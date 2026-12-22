@@ -30,6 +30,8 @@ rustdoc with warnings denied, the tests, and rustfmt. Run it before committing.
 `make gorm` drives the binary end to end with GORM over pgx; it needs the local
 MinIO and a sidecar from `run-local.sh` (see README.md). `make redis` does the
 same for the Redis side with go-redis, against `REDIS_URL` (a sidecar's port).
+`make stress` checks that no acknowledged write is lost under load while the bucket
+fails; run it after touching the commit path. It starts a MinIO of its own.
 
 ## Principles
 

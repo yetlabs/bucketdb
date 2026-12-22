@@ -1,4 +1,4 @@
-.PHONY: build test test-s3 fmt lint doc check gorm redis clean
+.PHONY: build test test-s3 fmt lint doc check gorm redis stress clean
 
 build:
 	cargo build --release
@@ -31,6 +31,11 @@ gorm: build
 # default), end to end. Its keys are under a prefix of their own, deleted at the end.
 redis: build
 	cd tests/redis && go run .
+
+# Load and integrity: parallel writers on several sidecars while the bucket fails and
+# sidecars are killed, on a MinIO of its own. About a minute.
+stress: build
+	cd tests/stress && go build -o stress . && ./stress
 
 clean:
 	cargo clean

@@ -323,6 +323,7 @@ database in MinIO: init 53 ms, first lookup 36 ms, cached 0.4 ms, BucketDB's RSS
 make check    # clippy (pedantic), rustdoc, tests, rustfmt: what CI runs
 make gorm     # GORM over pgx, end to end, against a local MinIO
 make redis    # go-redis, end to end, against a sidecar's Redis port (REDIS_URL)
+make stress   # load and integrity, with a failing bucket and killed sidecars (needs minio, sqlite3)
 ```
 
 `run-local.sh` starts a local MinIO and serves a database from it on :5460.
