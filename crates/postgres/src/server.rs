@@ -678,7 +678,7 @@ impl Session {
                         Some(&o) if o != 0 => o,
                         _ => match column {
                             Some(col) if col == sql::INTEGER_PARAM => types::INT8,
-                            Some(col) => self.decl_oid(sql, col),
+                            Some(col) => self.decl_oid(sql, col)?,
                             None => types::TEXT,
                         },
                     };
@@ -692,12 +692,14 @@ impl Session {
         Ok(Arc::new(Prepared { plan, param_oids, cols }))
     }
 
-    /// The OID of column col in one of the tables sql names.
-    fn decl_oid(&mut self, sql: &str, col: &str) -> u32 {
+    /// The OID of column col in one of the tables sql names. An error is the
+    /// statement's: one that read the bucket in vain may have ended the transaction,
+    /// and a type guessed instead would stay with the prepared statement.
+    fn decl_oid(&mut self, sql: &str, col: &str) -> Result<u32, PgError> {
         let version: i64 = self
             .conn
             .query_row("PRAGMA schema_version", [], |r| r.get(0))
-            .unwrap_or(0);
+            .map_err(|e| sqlite_error(&e))?;
         if version != self.decls_version {
             self.decls.clear();
             self.decls_version = version;
@@ -714,14 +716,14 @@ impl Session {
                         s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
                             .collect::<Result<Vec<_>, _>>()
                     })
-                    .unwrap_or_default();
+                    .map_err(|e| sqlite_error(&e))?;
                 self.decls.insert(table.clone(), cols);
             }
             if let Some((_, decl)) = self.decls[&table].iter().find(|(n, _)| n.eq_ignore_ascii_case(col)) {
-                return types::oid_of_decl(decl.as_deref());
+                return Ok(types::oid_of_decl(decl.as_deref()));
             }
         }
-        types::TEXT
+        Ok(types::TEXT)
     }
 
     fn command(&mut self, tag: &str) -> Result<(), PgError> {
@@ -740,6 +742,14 @@ impl Session {
             return Err(PgError::new(
                 "25P02",
                 "current transaction is aborted, commands ignored until end of transaction block",
+            ));
+        }
+        // An error may have ended SQLite's transaction under the client's: what comes
+        // next must not commit on its own.
+        if self.explicit && !self.failed && self.conn.is_autocommit() && matches!(p.plan, Plan::Sql { .. }) {
+            return Err(PgError::new(
+                "40000",
+                "the transaction was rolled back by an earlier error",
             ));
         }
         let result = self.exec_inner(p, params, formats, describe);
