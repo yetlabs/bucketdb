@@ -104,7 +104,7 @@ pub fn export(s3: &Client, db: &str, file: &str, threads: u64) -> io::Result<()>
         let mut pinned = m.clone();
         pinned.synced = Some(sum);
         let json = serde_json::to_vec(&pinned).map_err(io::Error::other)?;
-        if let Put::PreconditionFailed = s3.put(&store::manifest_key(db), &json, Cond::IfMatch(&snap.etag))? {
+        if let Put::PreconditionFailed { .. } = s3.put(&store::manifest_key(db), &json, Cond::IfMatch(&snap.etag))? {
             return Err(io::Error::other(format!(
                 "{file} holds v{}, but s3://{}/{db} changed meanwhile: export again",
                 m.version,
@@ -284,7 +284,9 @@ pub fn upsert(s3: &Client, db: &str, base: &str, updated: &str) -> io::Result<()
     manifest.segments.extend(segments.iter().cloned());
     manifest.synced = Some(digest(updated)?);
     let json = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-    if let Put::PreconditionFailed = s3.put(&store::manifest_key(db), &json, Cond::IfMatch(&snap.etag))? {
+    if let Put::PreconditionFailed { resent } = s3.put(&store::manifest_key(db), &json, Cond::IfMatch(&snap.etag))?
+        && !(resent && upsert_landed(s3, db, &manifest, &segments)?)
+    {
         for seg in &segments {
             let _ = s3.delete(&seg.key);
         }
@@ -392,6 +394,22 @@ pub fn import(s3: &Client, db: &str, file: &str, replace: bool, chunk_pages: u64
     Ok(())
 }
 
+/// Whether an upsert answered 412 is in the bucket all the same: its first PUT landed
+/// and the answer was lost.
+fn upsert_landed(s3: &Client, db: &str, sent: &Manifest, segments: &[Segment]) -> io::Result<bool> {
+    let Some(now) = store::fetch_manifest(s3, db)? else {
+        return Ok(false);
+    };
+    match segments.first() {
+        Some(seg) => now
+            .manifest
+            .holds(seg)
+            .ok_or_else(|| io::Error::other(format!("v{} was folded before it was confirmed", seg.version))),
+        // It only cut the file short: the version and its digest say.
+        None => Ok(now.manifest.version == sent.version && now.manifest.synced == sent.synced),
+    }
+}
+
 /// Swaps the manifest to a freshly uploaded base, over whatever version is there.
 fn replace_manifest(s3: &Client, db: &str, mut manifest: Manifest, base: &str, chunks: u64) -> io::Result<()> {
     let url = format!("s3://{}/{db}", s3.bucket());
@@ -408,7 +426,12 @@ fn replace_manifest(s3: &Client, db: &str, mut manifest: Manifest, base: &str, c
         }
         manifest.version = old.manifest.version + 1;
         let json = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-        if let Put::Done { .. } = s3.put(&store::manifest_key(db), &json, Cond::IfMatch(&old.etag))? {
+        let landed = match s3.put(&store::manifest_key(db), &json, Cond::IfMatch(&old.etag))? {
+            Put::Done { .. } => true,
+            // This upload's base named there: it landed, and its answer was lost.
+            Put::PreconditionFailed { .. } => store::fetch_manifest(s3, db)?.is_some_and(|s| s.manifest.base == base),
+        };
+        if landed {
             let now = store::now_unix();
             let retired: Vec<store::Retired> = store::objects(&old)
                 .into_iter()
@@ -459,7 +482,7 @@ pub fn ensure(s3: &Client, db: &str, chunk_pages: u64) -> io::Result<()> {
         &serde_json::to_vec(&empty(db, chunk_pages)).map_err(io::Error::other)?,
         Cond::IfNoneMatch,
     )? {
-        Put::Done { .. } | Put::PreconditionFailed => Ok(()),
+        Put::Done { .. } | Put::PreconditionFailed { .. } => Ok(()),
     }
 }
 

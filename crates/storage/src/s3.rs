@@ -68,8 +68,13 @@ pub enum Cond<'a> {
 
 #[derive(Debug)]
 pub enum Put {
-    Done { etag: String },
-    PreconditionFailed,
+    Done {
+        etag: String,
+    },
+    /// resent: the first try got no answer, so it may be the one that landed.
+    PreconditionFailed {
+        resent: bool,
+    },
 }
 
 /// A failure worth one more try: a connection the server closed (pooled, idle), or a timeout.
@@ -251,8 +256,12 @@ impl Client {
         // A pooled connection the server closed, or a call that outlived its timeout while
         // the process was frozen, is tried once more. A conditional PUT
         // that did land the first time answers 412 the second: the caller re-reads.
+        let mut resent = false;
         let mut res = match attempt() {
-            Err(e) if transient(&e) => attempt().map_err(io::Error::other)?,
+            Err(e) if transient(&e) => {
+                resent = true;
+                attempt().map_err(io::Error::other)?
+            }
             r => r.map_err(io::Error::other)?,
         };
         self.stats.puts.fetch_add(1, Ordering::Relaxed);
@@ -262,7 +271,7 @@ impl Client {
                 etag: header(&res, "etag"),
             }),
             // 409: a concurrent conditional write to the same key, as S3 answers it.
-            412 | 409 => Ok(Put::PreconditionFailed),
+            412 | 409 => Ok(Put::PreconditionFailed { resent }),
             s => Err(status_error("PUT", key, s, &mut res)),
         }
     }

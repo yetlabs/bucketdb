@@ -97,6 +97,24 @@ pub struct Snapshot {
     in_segments: HashMap<u64, (Arc<str>, u32)>,
 }
 
+impl Manifest {
+    /// Whether the commit that wrote seg is in this version. A conditional PUT whose
+    /// answer was lost is sent again and gets a 412 for having landed: only the
+    /// manifest tells that from a lost race. None when the compactions since folded
+    /// too much to say.
+    pub(crate) fn holds(&self, seg: &Segment) -> Option<bool> {
+        if self.segments.iter().chain(&self.recent).any(|s| s.key == seg.key) {
+            return Some(true);
+        }
+        // Compactions before 0.4.4 did not keep the keys of what they folded.
+        let nameless = |s: &Segment| s.version == seg.version && s.key.is_empty();
+        if self.recent_after >= seg.version || self.recent.iter().any(nameless) {
+            return None;
+        }
+        Some(false)
+    }
+}
+
 impl Snapshot {
     fn new(mut manifest: Manifest, etag: String) -> Snapshot {
         // Segments written before they carried a version have it in their key.
@@ -488,12 +506,13 @@ impl RemoteDb {
         })
     }
 
-    fn put_manifest(&self, manifest: &Manifest, over: &str) -> io::Result<Option<Arc<Snapshot>>> {
+    /// Err(resent) inside when the bucket holds another version than over.
+    fn put_manifest(&self, manifest: &Manifest, over: &str) -> io::Result<Result<Arc<Snapshot>, bool>> {
         let json = serde_json::to_vec(manifest).map_err(io::Error::other)?;
         Ok(
             match self.s3.put(&manifest_key(&self.name), &json, Cond::IfMatch(over))? {
-                Put::PreconditionFailed => None,
-                Put::Done { etag } => Some(Arc::new(Snapshot::new(manifest.clone(), etag))),
+                Put::PreconditionFailed { resent } => Err(resent),
+                Put::Done { etag } => Ok(Arc::new(Snapshot::new(manifest.clone(), etag))),
             },
         )
     }
@@ -503,7 +522,8 @@ impl RemoteDb {
     ///
     /// # Errors
     ///
-    /// On S3 errors; a lost race is `Ok(None)`, not an error.
+    /// On S3 errors, when the commit may or may not have landed; a lost race is
+    /// `Ok(None)`, not an error.
     pub fn commit(
         &self,
         base: &Arc<Snapshot>,
@@ -517,24 +537,52 @@ impl RemoteDb {
                 "a version of the past is read only",
             ));
         }
-        let pages: BTreeMap<u64, Vec<u8>> = dirty
+        // The next transaction must see what became of this one.
+        self.commit_over(base, dirty, reads, page_count)
+            .inspect_err(|_| self.stale())
+    }
+
+    fn commit_over(
+        &self,
+        base: &Arc<Snapshot>,
+        dirty: &BTreeMap<u64, Vec<u8>>,
+        reads: Option<&HashSet<u64>>,
+        our_count: u64,
+    ) -> io::Result<Option<Arc<Snapshot>>> {
+        let ours: BTreeMap<u64, Vec<u8>> = dirty
             .iter()
-            .filter(|(p, _)| **p <= page_count)
+            .filter(|(p, _)| **p <= our_count)
             .map(|(p, b)| (*p, b.clone()))
             .collect();
         let mut over = base.clone();
-        let mut pages = pages;
-        let mut page_count = page_count;
-        for attempt in 0..16 {
+        let mut pages = ours.clone();
+        let mut page_count = our_count;
+        let mut rebased = false;
+        for _ in 0..16 {
             let seg = self.write_segment(over.manifest.version + 1, &pages)?;
             let mut manifest = over.manifest.clone();
             manifest.version += 1;
             manifest.page_count = page_count;
             manifest.segments.push(seg.clone());
             manifest.synced = None;
-            if let Some(snap) = self.put_manifest(&manifest, &over.etag)? {
+            let (landed, newest) = match self.put_manifest(&manifest, &over.etag)? {
+                Ok(snap) => (true, snap),
+                Err(resent) => {
+                    let newest = match fetch_manifest(&self.s3, &self.name)? {
+                        Some(s) => Arc::new(s),
+                        None => return Err(io::Error::other("the manifest is gone")),
+                    };
+                    let landed = resent
+                        && newest.manifest.holds(&seg).ok_or_else(|| {
+                            io::Error::other(format!("v{} was folded before its commit was confirmed", seg.version))
+                        })?;
+                    (landed, newest)
+                }
+            };
+            if landed {
+                let snap = newest;
                 self.commits.fetch_add(1, Ordering::Relaxed);
-                if attempt > 0 {
+                if rebased {
                     self.rebased.fetch_add(1, Ordering::Relaxed);
                 }
                 let obj: Arc<str> = seg.key.as_str().into();
@@ -553,17 +601,12 @@ impl RemoteDb {
             // the pages the transaction read are known).
             let Some(reads) = reads else {
                 self.conflicts.fetch_add(1, Ordering::Relaxed);
+                self.adopt(&newest);
                 self.stale();
                 return Ok(None);
             };
-            let newest = match fetch_manifest(&self.s3, &self.name)? {
-                Some(s) => Arc::new(s),
-                None => return Err(io::Error::other("the manifest is gone")),
-            };
-            if let Some((p, n)) = self.replay(base, &newest, &pages, reads, page_count)? {
-                pages = p;
-                page_count = n;
-                over = newest;
+            if let Some((p, n)) = self.replay(base, &newest, &ours, reads, our_count)? {
+                (pages, page_count, over, rebased) = (p, n, newest, true);
             } else {
                 self.conflicts.fetch_add(1, Ordering::Relaxed);
                 self.adopt(&newest);
@@ -776,7 +819,7 @@ impl RemoteDb {
             .iter()
             .map(|s| Segment {
                 version: s.version,
-                key: String::new(),
+                key: s.key.clone(),
                 pages: s.pages.clone(),
             })
             .collect();
@@ -786,7 +829,18 @@ impl RemoteDb {
         // A commit that lands meanwhile only appends segments: they are kept, and they
         // still win over the rewritten chunks.
         for _ in 0..8 {
-            if let Some(new) = self.put_manifest(&manifest, &over.etag)? {
+            let (won, newest) = if let Ok(new) = self.put_manifest(&manifest, &over.etag)? {
+                (true, new)
+            } else {
+                let newest = match fetch_manifest(&self.s3, &self.name)? {
+                    Some(s) => Arc::new(s),
+                    None => return Err(io::Error::other("the manifest is gone")),
+                };
+                // Its chunks named there: this one landed, and its answer was lost.
+                (newest.manifest.chunks.values().any(|p| *p == prefix), newest)
+            };
+            if won {
+                let new = newest;
                 self.compactions.fetch_add(1, Ordering::Relaxed);
                 self.adopt(&new);
                 if let Err(e) = self.collect_garbage(retired) {
@@ -802,10 +856,6 @@ impl RemoteDb {
                 );
                 return Ok(Some(new));
             }
-            let newest = match fetch_manifest(&self.s3, &self.name)? {
-                Some(s) => Arc::new(s),
-                None => return Err(io::Error::other("the manifest is gone")),
-            };
             let n = &newest.manifest;
             if n.base != m.base
                 || n.chunks != m.chunks
@@ -912,7 +962,7 @@ pub fn create(s3: &s3::Client, db: &str, manifest: &Manifest) -> io::Result<()> 
     let json = serde_json::to_vec(manifest).map_err(io::Error::other)?;
     match s3.put(&manifest_key(db), &json, Cond::IfNoneMatch)? {
         Put::Done { .. } => Ok(()),
-        Put::PreconditionFailed => Err(io::Error::other(format!("database {db:?} already exists"))),
+        Put::PreconditionFailed { .. } => Err(io::Error::other(format!("database {db:?} already exists"))),
     }
 }
 
