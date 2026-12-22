@@ -6,7 +6,7 @@
 //! One SQLite connection per client connection, on the database's placeholder file,
 //! which the VFS serves from the bucket.
 
-use crate::sql::{self, Plan, Tag};
+use crate::sql::{self, Plan, ResultType, Tag};
 use crate::{funcs, types};
 use rusqlite::{Connection, types::Value};
 use std::collections::HashMap;
@@ -681,21 +681,32 @@ impl Session {
                 sql,
                 params,
                 param_columns,
+                result_types,
                 ..
             } => {
                 let stmt = self.conn.prepare_cached(sql).map_err(|e| sqlite_error(&e))?;
-                let cols = stmt
+                // None: an expression, typed below.
+                let decls: Vec<(String, Option<u32>)> = stmt
                     .columns()
                     .iter()
                     .map(|c| {
                         let oid = match c.decl_type() {
-                            None if types::catalog_bool(c.name()) => types::BOOL,
-                            decl => types::oid_of_decl(decl),
+                            None if types::catalog_bool(c.name()) => Some(types::BOOL),
+                            decl => decl.map(|d| types::oid_of_decl(Some(d))),
                         };
                         (c.name().to_string(), oid)
                     })
                     .collect();
                 drop(stmt);
+                let mut cols = Vec::with_capacity(decls.len());
+                for (i, (name, oid)) in decls.into_iter().enumerate() {
+                    let oid = match (oid, result_types.get(i)) {
+                        (Some(oid), _) => oid,
+                        (None, Some(Some(t))) => self.result_oid(sql, t)?,
+                        _ => types::TEXT,
+                    };
+                    cols.push((name, oid));
+                }
                 let mut oids = Vec::with_capacity(*params);
                 for (i, column) in param_columns.iter().enumerate().take(*params) {
                     let oid = match given.get(i) {
@@ -714,6 +725,24 @@ impl Session {
             _ => (vec![], vec![]),
         };
         Ok(Arc::new(Prepared { plan, param_oids, cols }))
+    }
+
+    /// The OID Postgres gives an expression of the select list.
+    fn result_oid(&mut self, sql: &str, t: &ResultType) -> Result<u32, PgError> {
+        Ok(match t {
+            ResultType::Is(oid) => *oid,
+            ResultType::Column(c) => self.decl_oid(sql, c)?,
+            // An integer sum stays an integer (Postgres widens a bigint's to numeric).
+            ResultType::Sum(c) => match self.decl_oid(sql, c)? {
+                oid @ (types::INT8 | types::NUMERIC | types::FLOAT8) => oid,
+                _ => types::TEXT,
+            },
+            ResultType::Avg(c) => match self.decl_oid(sql, c)? {
+                types::INT8 | types::NUMERIC => types::NUMERIC,
+                types::FLOAT8 => types::FLOAT8,
+                _ => types::TEXT,
+            },
+        })
     }
 
     /// The OID of column col in one of the tables sql names. An error is the
@@ -952,6 +981,7 @@ fn raw_plan(q: &str) -> Option<Plan> {
         tag,
         params: 0,
         param_columns: vec![],
+        result_types: vec![],
     })
 }
 

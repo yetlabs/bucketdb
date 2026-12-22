@@ -30,6 +30,9 @@ pub enum Plan {
         tag: Tag,
         params: usize,
         param_columns: Vec<Option<String>>,
+        /// The type of each select-list expression, where it is known: SQLite types
+        /// only plain columns.
+        result_types: Vec<Option<ResultType>>,
     },
     Begin,
     Commit,
@@ -47,6 +50,19 @@ pub enum Plan {
         tag: String,
     },
     Empty,
+}
+
+/// The type of a select-list expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultType {
+    /// This OID.
+    Is(u32),
+    /// The type of a column (min, max).
+    Column(String),
+    /// sum() of a column.
+    Sum(String),
+    /// avg() of a column.
+    Avg(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +157,7 @@ fn plan(mut stmt: Statement) -> Result<Plan, String> {
                     tag: Tag::Other("ALTER TABLE"),
                     params: 0,
                     param_columns: vec![],
+                    result_types: vec![],
                 });
             }
             if let Statement::AlterTable(at) = &mut stmt
@@ -158,6 +175,7 @@ fn plan(mut stmt: Statement) -> Result<Plan, String> {
         Statement::Explain { .. } => Tag::Select,
         _ => Tag::Other("OK"),
     };
+    let result_types = result_types(&stmt);
     rewrite(&mut stmt)?;
     let param_columns = param_columns(&stmt);
     let sql = stmt.to_string();
@@ -183,6 +201,7 @@ fn plan(mut stmt: Statement) -> Result<Plan, String> {
         tag,
         params,
         param_columns,
+        result_types,
     })
 }
 
@@ -246,6 +265,68 @@ fn parse_expr(sql: &str) -> Result<Expr, String> {
         .try_with_sql(sql)
         .and_then(|mut p| p.parse_expr())
         .map_err(|e| e.to_string())
+}
+
+/// The types of a query's select list, as far as they are known; none after a `*`,
+/// whose columns are not counted here.
+fn result_types(stmt: &Statement) -> Vec<Option<ResultType>> {
+    let Statement::Query(q) = stmt else { return vec![] };
+    let ast::SetExpr::Select(sel) = q.body.as_ref() else {
+        return vec![];
+    };
+    sel.projection
+        .iter()
+        .map_while(|item| match item {
+            ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => Some(result_type(e)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn result_type(e: &Expr) -> Option<ResultType> {
+    let column = |e: &Expr| match e {
+        Expr::Identifier(i) => Some(i.value.clone()),
+        Expr::CompoundIdentifier(v) => v.last().map(|i| i.value.clone()),
+        _ => None,
+    };
+    match e {
+        Expr::Nested(inner) => result_type(inner),
+        Expr::Cast { data_type, .. } => match cast_target(data_type)? {
+            "INTEGER" => Some(ResultType::Is(types::INT8)),
+            "REAL" => Some(ResultType::Is(types::oid_of_decl(Some(&types::sqlite_decl(
+                &data_type.to_string(),
+            ))))),
+            _ => None,
+        },
+        Expr::Function(f) => {
+            let ast::FunctionArguments::List(list) = &f.args else {
+                return None;
+            };
+            let args: Vec<&Expr> = list
+                .args
+                .iter()
+                .filter_map(|a| match a {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                })
+                .collect();
+            match object_text(&f.name).to_ascii_lowercase().as_str() {
+                "count" => Some(ResultType::Is(types::INT8)),
+                "coalesce" => args.iter().find_map(|a| result_type(a)),
+                name @ ("min" | "max" | "sum" | "avg") => {
+                    let [arg] = args.as_slice() else { return None };
+                    let col = column(arg)?;
+                    Some(match name {
+                        "sum" => ResultType::Sum(col),
+                        "avg" => ResultType::Avg(col),
+                        _ => ResultType::Column(col),
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The SQLite type a cast goes to, None to keep the value as it is.
