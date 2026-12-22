@@ -314,6 +314,8 @@ pub fn sql_error(e: &rusqlite::Error) -> String {
         match f.extended_code {
             13 => return "ERR transaction too large: it writes more than BUCKETDB_MAX_TXN_MB".into(),
             8 => return "READONLY You can't write against a read only replica.".into(),
+            // vfs::COMMIT_UNKNOWN: the bucket did not confirm the commit.
+            15 => return "ERR the bucket did not confirm the commit: it may have been applied or not".into(),
             5 | 6 | 517 => return "TRYAGAIN another writer committed first; try again".into(),
             _ => {}
         }

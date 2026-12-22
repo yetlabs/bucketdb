@@ -86,6 +86,7 @@ fn sqlite_error(e: &rusqlite::Error) -> PgError {
             787 => "23503",
             275 => "23514",
             5 | 6 => "55P03",
+            15 => "08007", // vfs::COMMIT_UNKNOWN: the bucket did not confirm the commit
             13 => "54000", // SQLITE_FULL: the transaction passed BUCKETDB_MAX_TXN_MB
             8 => "25006",  // SQLITE_READONLY: a version of the past
             _ => "",
@@ -94,6 +95,12 @@ fn sqlite_error(e: &rusqlite::Error) -> PgError {
             return PgError::new(
                 code,
                 "could not serialize access: another writer committed first; run the transaction again",
+            );
+        }
+        if code == "08007" {
+            return PgError::new(
+                code,
+                "the bucket did not confirm the commit: it may have been applied or not",
             );
         }
         if code == "54000" {

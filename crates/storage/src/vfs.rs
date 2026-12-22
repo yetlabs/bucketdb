@@ -22,6 +22,12 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// What a commit the bucket did not confirm answers: it may have landed or not. Not
+/// SQLITE_IOERR: SQLite takes one from COMMIT_ATOMIC_WRITE for a batch the file system
+/// cannot do, and writes the pages again without a batch. Those writes are dropped (the
+/// file is poisoned), so the COMMIT would report success with nothing written.
+pub const COMMIT_UNKNOWN: c_int = ffi::SQLITE_PROTOCOL;
+
 struct Entry {
     db: Arc<RemoteDb>,
     /// The connection (file id) that holds RESERVED or more.
@@ -250,7 +256,7 @@ impl RemoteFile {
             Err(e) => {
                 log::error!("bucketdb: commit {}: {e}", self.entry.db.name);
                 self.poisoned = true;
-                ffi::SQLITE_IOERR_WRITE
+                COMMIT_UNKNOWN
             }
         }
     }

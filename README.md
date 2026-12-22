@@ -92,7 +92,9 @@ psql postgres://postgres@localhost:5432/app -c 'select count(*) from users'
   ETag the transaction started from. When another commit got there first, the
   transaction is replayed over it if the winner wrote none of the pages this one
   read or wrote (page 1's counters are merged; a schema change never is). Otherwise
-  it gets `40001 serialization_failure` and runs again, as ORMs do on their own. To
+  it gets `40001 serialization_failure` and runs again, as ORMs do on their own. A
+  commit the bucket did not confirm (an S3 error, an answer that never came) gets
+  `08007`: it may be there or not, and running it again is the client's call. To
   know what a transaction read, each one sees its own change counter in page 1, so
   SQLite drops its page cache at every start and every page comes through the VFS
   (from BucketDB's cache). A
