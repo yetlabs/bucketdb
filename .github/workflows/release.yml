@@ -45,18 +45,21 @@ jobs:
           done
           exit 1
 
-  # Each architecture builds on its own runner, no cross compiler. Linux links musl
-  # statically: no libc to match, and the image can be the binary alone (the TLS
-  # roots are compiled in, webpki-roots). The builds run beside ci-passed; only
-  # what publishes needs both.
+  # Linux builds on a runner of its own architecture and links musl statically: no
+  # libc to match, and the image can be the binary alone (the TLS roots are compiled
+  # in, webpki-roots). macOS is cross-compiled on Linux with zig as the C compiler
+  # and linker: GitHub's macOS runners can stay queued until the run is cancelled,
+  # and nothing BucketDB links needs Apple's SDK (zig signs the arm64 binary ad hoc,
+  # as macOS requires). The builds run beside ci-passed; only what publishes needs
+  # both.
   build:
     strategy:
       matrix:
         include:
           - { os: ubuntu-24.04,     target: x86_64-unknown-linux-musl,  name: bucketdb-linux-amd64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: bucketdb-linux-arm64 }
-          - { os: macos-latest,     target: x86_64-apple-darwin,        name: bucketdb-darwin-amd64 }
-          - { os: macos-latest,     target: aarch64-apple-darwin,       name: bucketdb-darwin-arm64 }
+          - { os: ubuntu-24.04,     target: x86_64-apple-darwin,        name: bucketdb-darwin-amd64 }
+          - { os: ubuntu-24.04,     target: aarch64-apple-darwin,       name: bucketdb-darwin-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -64,20 +67,34 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       # SQLite and ring are C: compiled for musl with musl-gcc.
-      - if: runner.os == 'Linux'
+      - if: contains(matrix.target, 'linux')
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
           echo "CC_$(echo '${{ matrix.target }}' | tr '-' '_')=musl-gcc" >> "$GITHUB_ENV"
+      # Both pinned: they decide what goes in the binary.
+      - if: contains(matrix.target, 'apple')
+        env:
+          ZIG: zig-linux-x86_64-0.13.0
+          ZIG_SHA256: d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/0.13.0/$ZIG.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$ZIG" >> "$GITHUB_PATH"
+          cargo install cargo-zigbuild --locked --version 0.25.1
       - name: build
         run: |
           set -eu
-          cargo build --release --target "${{ matrix.target }}"
+          case "${{ matrix.target }}" in *apple*) build=zigbuild ;; *) build=build ;; esac
+          cargo "$build" --release --locked --target "${{ matrix.target }}"
           mkdir dist
           # A bare binary, not an archive: one file to download and run. No version
           # in the name, so releases/latest/download/<name> always resolves.
           cp "target/${{ matrix.target }}/release/bucketdb" "dist/${{ matrix.name }}"
           ls -l dist
-          if [ "$RUNNER_OS" = Linux ]; then file dist/*; ! ldd dist/* 2>/dev/null | grep -q '=>'; fi
+          file dist/*
+          case "${{ matrix.target }}" in *linux*) ! ldd dist/* 2>/dev/null | grep -q '=>' ;; esac
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
