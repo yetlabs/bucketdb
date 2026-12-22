@@ -214,6 +214,27 @@ fn a_compaction_whose_answer_was_lost_keeps_its_chunks() {
     assert_eq!((read(&s3, "db", 2), read(&s3, "db", 3)), (1, 2));
 }
 
+#[test]
+fn a_race_lost_to_this_process_asks_nothing_of_the_bucket() {
+    let (bucket, s3) = Bucket::start();
+    sync::create(&s3, "db", 4).unwrap();
+    let db = open(&s3, "db");
+    put(&db, 2, 1, 4);
+    let base = db.snapshot().unwrap();
+    put(&db, 2, 2, 4);
+    let before = bucket.requests.load(Ordering::Relaxed);
+    let reads = HashSet::from([2]);
+    let lost = db
+        .commit(&base, &BTreeMap::from([(3, page(9))]), Some(&reads), 4)
+        .unwrap();
+    assert!(lost.is_none(), "it read a page since changed");
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), before);
+    // One that read nothing of it is replayed over it.
+    let done = db.commit(&base, &BTreeMap::from([(3, page(9))]), Some(&HashSet::new()), 4);
+    assert!(done.unwrap().is_some());
+    assert_eq!((read(&s3, "db", 2), read(&s3, "db", 3)), (2, 9));
+}
+
 /// Its version was folded and forgotten since, but nothing was sent twice: no doubt.
 #[test]
 fn a_sidecar_far_behind_loses_the_race() {

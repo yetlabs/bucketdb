@@ -558,6 +558,20 @@ impl RemoteDb {
         let mut pages = ours.clone();
         let mut page_count = our_count;
         let mut rebased = false;
+        // A newer version is known already (this process's last commit, often): the
+        // race is lost without asking the bucket.
+        let known = lock(&self.current).snap.clone();
+        if known.manifest.version > base.manifest.version {
+            let replayed = match reads {
+                Some(reads) => self.replay(base, &known, &ours, reads, our_count)?,
+                None => None,
+            };
+            let Some((p, n)) = replayed else {
+                self.conflicts.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            };
+            (pages, page_count, over, rebased) = (p, n, known, true);
+        }
         for _ in 0..16 {
             let seg = self.write_segment(over.manifest.version + 1, &pages)?;
             let mut manifest = over.manifest.clone();
