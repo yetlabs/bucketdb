@@ -164,6 +164,13 @@ pub fn serve(listener: TcpListener, cfg: Arc<Config>) -> io::Result<()> {
     Ok(())
 }
 
+/// SQLite's wait for the write lock, 30 s at an even pace. Its own backs off to 100 ms a
+/// try, and would seldom find the lock free among writers that ask more often.
+fn busy(tries: i32) -> bool {
+    std::thread::sleep(Duration::from_millis(5));
+    tries < 6000
+}
+
 /// Deletes the rows of expired keys, every so often, through the writer: a read
 /// finds whether there are any, so an idle database is never written. Every
 /// sidecar sweeps; two at once lose a race and the loser finds nothing left.
@@ -200,7 +207,7 @@ fn sweeper(writer: &Writer, reader: &Connection, name: &str, every: Duration) {
 
 fn open(path: &std::path::Path, read_only: bool) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.busy_timeout(Duration::from_secs(30))?;
+    conn.busy_handler(Some(busy))?;
     conn.set_prepared_statement_cache_capacity(64);
     if read_only {
         // A version from before the tables: empty ones of the connection's own.

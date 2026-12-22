@@ -15,6 +15,10 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// How long a statement waits for the write lock another connection holds.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct Config {
@@ -125,6 +129,26 @@ fn sqlite_error(e: &rusqlite::Error) -> PgError {
         "XX000"
     };
     PgError::new(code, msg)
+}
+
+/// SQLite's wait for the write lock, 30 s at an even pace. Its own backs off to 100 ms a
+/// try, and would seldom find the lock free among writers that ask more often.
+fn busy(tries: i32) -> bool {
+    std::thread::sleep(Duration::from_millis(5));
+    tries < 6000
+}
+
+/// Whether to run a statement again after e: another connection holds the write lock.
+/// SQLite waits for it on its own (busy) except in a transaction that has read
+/// already, where two rollback-journal writers could wait for each other. Here readers
+/// block nobody, so waiting is safe; nothing of the statement ran yet.
+fn wait_for_lock(explicit: bool, started: Instant, e: &rusqlite::Error) -> bool {
+    let busy = matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.extended_code == 5);
+    if !busy || !explicit || started.elapsed() >= LOCK_TIMEOUT {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    true
 }
 
 #[derive(Debug)]
@@ -838,8 +862,13 @@ impl Session {
                     }
                 }
                 let ncols = stmt.column_count();
+                let started = Instant::now();
                 if ncols == 0 {
-                    stmt.raw_execute().map_err(|e| sqlite_error(&e))?;
+                    while let Err(e) = stmt.raw_execute() {
+                        if !wait_for_lock(self.explicit, started, &e) {
+                            return Err(sqlite_error(&e));
+                        }
+                    }
                     drop(stmt);
                     let n = self.conn.changes();
                     return self.command(&tag_text(*tag, n));
@@ -851,7 +880,17 @@ impl Session {
                 let mut rows = stmt.raw_query();
                 let mut n = 0u64;
                 let mut buf = Vec::with_capacity(256);
-                while let Some(row) = rows.next().map_err(|e| sqlite_error(&e))? {
+                loop {
+                    let row = match rows.next() {
+                        Ok(Some(row)) => row,
+                        Ok(None) => break,
+                        Err(e) if n == 0 && wait_for_lock(self.explicit, started, &e) => {
+                            drop(rows);
+                            rows = stmt.raw_query();
+                            continue;
+                        }
+                        Err(e) => return Err(sqlite_error(&e)),
+                    };
                     buf.clear();
                     buf.extend_from_slice(&(ncols as i16).to_be_bytes());
                     for i in 0..ncols {
@@ -918,7 +957,8 @@ fn raw_plan(q: &str) -> Option<Plan> {
 
 fn open(path: &std::path::Path, db: &str, read_only: bool) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA case_sensitive_like = ON; PRAGMA foreign_keys = ON;")?;
+    conn.busy_handler(Some(busy))?;
+    conn.execute_batch("PRAGMA case_sensitive_like = ON; PRAGMA foreign_keys = ON;")?;
     conn.set_prepared_statement_cache_capacity(256);
     funcs::register(&conn, db)?;
     conn.execute_batch(funcs::CATALOG)?;
