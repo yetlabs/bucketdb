@@ -126,7 +126,19 @@ psql postgres://postgres@localhost:5432/app -c 'select count(*) from users'
   unnamed select-list expressions get Postgres' names (`count`, the cast operand's).
   `$1` stays: SQLite takes it as a parameter. RETURNING and ON CONFLICT are SQLite's
   own. SET, SHOW, DISCARD, CREATE EXTENSION are session-level no-ops; ALTER COLUMN
-  TYPE / SET DEFAULT are no-ops too (SQLite columns are typeless).
+  TYPE / SET DEFAULT are no-ops too (SQLite columns are typeless). Also rewritten:
+  DISTINCT ON, NULL ordering, `DELETE ... USING`, TRUNCATE, an ALTER TABLE of several
+  operations, generated columns, `interval` arithmetic, date_trunc, extract, regular
+  expressions, the jsonb operators and functions, percentile_cont/disc, unaccent.
+- Sequences (`nextval`, `currval`, `setval`, `CREATE SEQUENCE`) and functions of one
+  `LANGUAGE sql` expression, expanded where they are called. Unlike Postgres, a
+  `nextval` rolled back with its transaction gives its number back.
+- Isolation is SERIALIZABLE unless asked: a transaction keeps one snapshot, and may get
+  `40001`. `BUCKETDB_ISOLATION="read committed"`, `BEGIN ISOLATION LEVEL READ COMMITTED`
+  or `SET default_transaction_isolation` give Postgres' default: each statement until
+  the first write sees what is committed by then, and a write waits for the other
+  writer of the same sidecar in place of failing. Between sidecars `40001` is still
+  possible. `FOR UPDATE` takes the sidecar's one write lock, not the rows'.
 - Catalogs: per-connection views of `information_schema` (tables, columns,
   table_constraints, constraint_column_usage) and `pg_catalog` (pg_class,
   pg_attribute, pg_attrdef, pg_index, pg_constraint, pg_type, pg_namespace,
@@ -140,7 +152,7 @@ psql postgres://postgres@localhost:5432/app -c 'select count(*) from users'
 - Types: a column keeps its Postgres type as its declared type; that decides the OID.
   Booleans are 1/0, timestamps UTC text, so they sort as they compare. A parameter's
   type comes from the column it meets (`col = $1`, `IN`, `BETWEEN`, INSERT, UPDATE
-  SET, LIMIT/OFFSET).
+  SET, ON CONFLICT DO UPDATE SET, LIMIT/OFFSET).
 - Functions SQLite lacks: now(), version(), current_schema(), current_database(),
   lpad, rpad, left, right, gen_random_uuid(), pg_sleep.
 - Timestamps with an offset are stored in UTC.
@@ -195,6 +207,9 @@ over the same database. RESP2, so redis-cli, go-redis, redis-py and the like:
   from start to end comes back exactly once. Cursors are kept by the sidecar
   (the last 10,000), and any of its connections may go on with one. A pattern's
   literal prefix (`session:*`) reads only that range of keys; `KEYS` too.
+- Lists: `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LREM`, `LTRIM`, `LMOVE`,
+  `BLPOP`, `BRPOP` and the rest of them, kept in the database, so a queue survives.
+  Pub/sub: `SUBSCRIBE`, `PSUBSCRIBE`, `PUBLISH`, `PUBSUB`, inside one sidecar.
 - `EXEC` runs its queued commands in one transaction, one commit, each in a
   savepoint: one that fails leaves the others, as in Redis; a command refused when
   queued (unknown, wrong arity) discards them all (`EXECABORT`). `WATCH` keeps a
@@ -256,6 +271,8 @@ Tuning: `BUCKETDB_CACHE_MB` (64), `BUCKETDB_READAHEAD` (16 pages),
 `BUCKETDB_DISK_CACHE_DIR`, `BUCKETDB_DISK_CACHE_MB` (1024),
 `BUCKETDB_COMPACT_SEGMENTS` (100), `BUCKETDB_GRACE_SECONDS` (600), `BUCKETDB_REPLAY` (on),
 `BUCKETDB_LOG`.
+
+Isolation: `BUCKETDB_ISOLATION` (serializable; or read committed).
 
 Limits: `BUCKETDB_MAX_CONNECTIONS` (64; one more gets `53300`), `BUCKETDB_MAX_TXN_MB`
 (256; a transaction writing more gets `54000` and rolls back, instead of growing
@@ -331,9 +348,14 @@ See [AGENTS.md](AGENTS.md) for the conventions (English, Conventional Commits).
 
 ## Not yet
 
-- Redis: lists, sets and sorted sets, `FLUSHALL`; no pub/sub, blocking commands or Lua.
+- Redis: sets and sorted sets, `FLUSHALL`, Lua.
+- Redis pub/sub between sidecars: it is in memory, so a message reaches the connections
+  of the sidecar it was published on. In Lambda each instance has its own, frozen
+  between invocations: use a service of the cloud's there (SQS, API Gateway WebSocket).
+- `varchar(n)` does not limit the length. A numeric keeps no scale: `1.50` reads `1.5`.
 - CHECK constraints in `\d table`, and psql's other `\d` commands (functions, types, roles).
-- Arrays, interval arithmetic, COPY, LISTEN/NOTIFY, generate_series.
+- Arrays, COPY, LISTEN/NOTIFY, generate_series, to_char, LATERAL, plpgsql, triggers,
+  `AT TIME ZONE` other than UTC, DISTINCT ON with `*` over a join.
 - A foreign key or check added with ALTER TABLE is accepted but not enforced
   (SQLite only takes constraints in CREATE TABLE); one in CREATE TABLE is.
 - A transaction that started before a compaction cannot be replayed after it: it
