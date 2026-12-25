@@ -2,14 +2,16 @@
 //! two differ, printed back. What SQLite already takes stays as it is: `$1`
 //! parameters (named parameters to SQLite), RETURNING, ON CONFLICT, quoted names.
 //!
-//! The rewrites: casts to SQLite's types, ILIKE, the regex operators, COLLATE, a
-//! `public.` schema, row locks, the Postgres column types and serials of CREATE
-//! TABLE, index methods, the statements that only set or show session state, and
-//! the catalog functions psql's `\d` calls.
+//! The rewrites here: a `public.` schema, row locks, the Postgres column types and
+//! serials of CREATE TABLE, index methods, ALTER TABLE, sequences and SQL functions,
+//! and the statements that only set or show session state. Expressions are expr.rs',
+//! the shape of queries query.rs'.
 
-use crate::types;
+use crate::catalog::{Catalog, FUNCTION, SEQUENCE};
+use crate::expr::{self, column_name};
+use crate::{query, types};
 use sqlparser::ast::{
-    self, CastKind, ColumnOption, DataType, Expr, Ident, ObjectName, ObjectNamePart, Statement, TableConstraint, Value,
+    self, ColumnOption, DataType, Expr, Ident, ObjectName, ObjectNamePart, Statement, TableConstraint, Value,
     visit_expressions_mut, visit_relations_mut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
@@ -17,24 +19,47 @@ use sqlparser::parser::Parser;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
-/// A parameter_columns entry for a parameter that is an integer by its place.
-pub const INTEGER_PARAM: &str = "\0integer";
+/// Where a parameter's type comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamType {
+    /// This OID.
+    Is(u32),
+    /// The type of the column it meets.
+    Column(String),
+}
+
+/// Why a statement is refused: SQLSTATE and message.
+pub type Refused = (&'static str, String);
 
 /// What a client statement becomes.
 #[derive(Debug, Clone)]
 pub enum Plan {
-    /// SQL for SQLite, with the tag its CommandComplete carries and the columns each
-    /// `$n` stands for (for the parameter types).
+    /// SQL for SQLite, with the tag its CommandComplete carries and what each
+    /// `$n` stands for.
     Sql {
         sql: String,
         tag: Tag,
         params: usize,
-        param_columns: Vec<Option<String>>,
+        param_types: Vec<Option<ParamType>>,
         /// The type of each select-list expression, where it is known: SQLite types
         /// only plain columns.
         result_types: Vec<Option<ResultType>>,
+        /// SELECT ... FOR UPDATE: the rows stay as they were read until the end.
+        lock: bool,
     },
-    Begin,
+    /// Statements that are one in Postgres, in one transaction.
+    Batch {
+        sqls: Vec<String>,
+        tag: &'static str,
+    },
+    /// Whether it asks for READ COMMITTED, None when it does not say.
+    Begin {
+        read_committed: Option<bool>,
+    },
+    /// SET TRANSACTION, of the one under way.
+    Isolation {
+        read_committed: bool,
+    },
     Commit,
     Rollback,
     /// SET name = value: kept for SHOW, otherwise a no-op.
@@ -63,6 +88,8 @@ pub enum ResultType {
     Sum(String),
     /// avg() of a column.
     Avg(String),
+    /// Arithmetic on two.
+    Math(Box<ResultType>, Box<ResultType>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,25 +101,20 @@ pub enum Tag {
     Other(&'static str),
 }
 
-/// See the module documentation.
+/// The statements of a query string; none when it is empty.
 ///
 /// # Errors
 ///
-/// When the text is not Postgres SQL that bucketdb can run.
-pub fn parse(sql: &str) -> Result<Vec<Plan>, String> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    if trimmed.is_empty() {
-        return Ok(vec![Plan::Empty]);
-    }
-    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| e.to_string())?;
-    stmts.into_iter().map(plan).collect()
+/// When the text is not Postgres SQL.
+pub fn parse(sql: &str) -> Result<Vec<Statement>, String> {
+    Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| e.to_string())
 }
 
 fn ident_text(i: &Ident) -> String {
     i.value.clone()
 }
 
-fn object_text(o: &ObjectName) -> String {
+pub fn object_text(o: &ObjectName) -> String {
     o.0.iter()
         .filter_map(|p| match p {
             ObjectNamePart::Identifier(i) => Some(i.value.clone()),
@@ -102,11 +124,43 @@ fn object_text(o: &ObjectName) -> String {
         .join(".")
 }
 
-fn plan(mut stmt: Statement) -> Result<Plan, String> {
+fn unsupported(m: String) -> Refused {
+    ("0A000", m)
+}
+
+/// Whether the modes name an isolation level, and it is READ COMMITTED (or less).
+fn read_committed(modes: &[ast::TransactionMode]) -> Option<bool> {
+    use ast::TransactionIsolationLevel as L;
+    modes.iter().rev().find_map(|m| match m {
+        ast::TransactionMode::IsolationLevel(l) => Some(matches!(l, L::ReadCommitted | L::ReadUncommitted)),
+        ast::TransactionMode::AccessMode(_) => None,
+    })
+}
+
+/// See the module documentation.
+///
+/// # Errors
+///
+/// When the statement is not one that bucketdb can run.
+pub fn plan(mut stmt: Statement, catalog: &mut Catalog<'_>) -> Result<Plan, Refused> {
     let tag = match &stmt {
-        Statement::StartTransaction { .. } => return Ok(Plan::Begin),
+        Statement::StartTransaction { modes, .. } => {
+            return Ok(Plan::Begin {
+                read_committed: read_committed(modes),
+            });
+        }
         Statement::Commit { .. } => return Ok(Plan::Commit),
         Statement::Rollback { savepoint: None, .. } => return Ok(Plan::Rollback),
+        Statement::Set(ast::Set::SetTransaction { modes, session, .. }) => {
+            return Ok(match (read_committed(modes), session) {
+                (Some(read_committed), false) => Plan::Isolation { read_committed },
+                (Some(rc), true) => Plan::Set {
+                    name: ISOLATION.into(),
+                    value: if rc { "read committed" } else { "serializable" }.into(),
+                },
+                (None, _) => Plan::Noop { tag: "SET".into() },
+            });
+        }
         Statement::Set(set) => return Ok(plan_set(set)),
         Statement::ShowVariable { variable } => {
             return Ok(Plan::Show {
@@ -123,6 +177,20 @@ fn plan(mut stmt: Statement) -> Result<Plan, String> {
                 tag: "CREATE EXTENSION".into(),
             });
         }
+        Statement::Comment { .. } => return Ok(Plan::Noop { tag: "COMMENT".into() }),
+        Statement::CreateSequence { .. } => return create_sequence(&stmt).map_err(unsupported),
+        Statement::CreateFunction(f) => return create_function(f),
+        Statement::DropFunction(f) => return Ok(drop_function(f)),
+        Statement::Truncate(t) => {
+            return Ok(Plan::Batch {
+                sqls: t
+                    .table_names
+                    .iter()
+                    .map(|t| format!("DELETE FROM {}", bare_name(&t.name)))
+                    .collect(),
+                tag: "TRUNCATE TABLE",
+            });
+        }
         Statement::Query(_) => Tag::Select,
         Statement::Insert(_) => Tag::Insert,
         Statement::Update(_) => Tag::Update,
@@ -130,6 +198,21 @@ fn plan(mut stmt: Statement) -> Result<Plan, String> {
         Statement::CreateTable(_) => Tag::Other("CREATE TABLE"),
         Statement::CreateIndex(_) => Tag::Other("CREATE INDEX"),
         Statement::CreateView { .. } => Tag::Other("CREATE VIEW"),
+        Statement::Drop {
+            object_type: ast::ObjectType::Sequence,
+            if_exists,
+            names,
+            ..
+        } => {
+            let exists = if *if_exists { "IF EXISTS " } else { "" };
+            return Ok(Plan::Batch {
+                sqls: names
+                    .iter()
+                    .map(|n| format!("DROP TABLE {exists}{}", hidden(SEQUENCE, &relation_name(n))))
+                    .collect(),
+                tag: "DROP SEQUENCE",
+            });
+        }
         Statement::Drop { object_type, .. } => match object_type {
             ast::ObjectType::Table => Tag::Other("DROP TABLE"),
             ast::ObjectType::Index => Tag::Other("DROP INDEX"),
@@ -156,16 +239,18 @@ fn plan(mut stmt: Statement) -> Result<Plan, String> {
                     sql,
                     tag: Tag::Other("ALTER TABLE"),
                     params: 0,
-                    param_columns: vec![],
+                    param_types: vec![],
                     result_types: vec![],
+                    lock: false,
                 });
             }
-            if let Statement::AlterTable(at) = &mut stmt
-                && alter_table(at)?
-            {
-                return Ok(Plan::Noop {
-                    tag: "ALTER TABLE".into(),
-                });
+            if let Statement::AlterTable(at) = &mut stmt {
+                alter_table(at, catalog).map_err(unsupported)?;
+                if at.operations.is_empty() {
+                    return Ok(Plan::Noop {
+                        tag: "ALTER TABLE".into(),
+                    });
+                }
             }
             Tag::Other("ALTER TABLE")
         }
@@ -175,13 +260,39 @@ fn plan(mut stmt: Statement) -> Result<Plan, String> {
         Statement::Explain { .. } => Tag::Select,
         _ => Tag::Other("OK"),
     };
-    let result_types = result_types(&stmt);
-    rewrite(&mut stmt)?;
-    let param_columns = param_columns(&stmt);
+    let lock = matches!(&stmt, Statement::Query(q) if !q.locks.is_empty());
+    let casts = cast_params(&stmt);
+    let result_types = rewrite(&mut stmt, catalog)?;
+    // SQLite alters one thing at a time.
+    if let Statement::AlterTable(at) = &stmt
+        && at.operations.len() > 1
+    {
+        let sqls = at
+            .operations
+            .iter()
+            .map(|op| {
+                let mut one = at.clone();
+                one.operations = vec![op.clone()];
+                Statement::AlterTable(one).to_string()
+            })
+            .collect();
+        return Ok(Plan::Batch {
+            sqls,
+            tag: "ALTER TABLE",
+        });
+    }
     let sql = stmt.to_string();
     let params = max_placeholder(&sql);
-    let mut param_columns = param_columns;
-    param_columns.resize(params, None);
+    let mut param_types: Vec<Option<ParamType>> = param_columns(&stmt)
+        .into_iter()
+        .map(|c| c.map(ParamType::Column))
+        .collect();
+    param_types.resize(params, None);
+    for (n, oid) in casts {
+        if let Some(t) = n.checked_sub(1).and_then(|i| param_types.get_mut(i)) {
+            *t = Some(ParamType::Is(oid));
+        }
+    }
     // LIMIT $n and OFFSET $n count rows: integers.
     for kw in ["LIMIT $", "OFFSET $"] {
         let mut rest = sql.as_str();
@@ -190,9 +301,9 @@ fn plan(mut stmt: Statement) -> Result<Plan, String> {
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             if let Ok(n) = digits.parse::<usize>()
                 && (1..=params).contains(&n)
-                && param_columns[n - 1].is_none()
+                && param_types[n - 1].is_none()
             {
-                param_columns[n - 1] = Some(INTEGER_PARAM.to_string());
+                param_types[n - 1] = Some(ParamType::Is(types::INT8));
             }
         }
     }
@@ -200,10 +311,14 @@ fn plan(mut stmt: Statement) -> Result<Plan, String> {
         sql,
         tag,
         params,
-        param_columns,
+        param_types,
         result_types,
+        lock,
     })
 }
+
+/// The setting a session's isolation level is.
+pub const ISOLATION: &str = "default_transaction_isolation";
 
 fn plan_set(set: &ast::Set) -> Plan {
     let text = set.to_string();
@@ -260,11 +375,208 @@ fn max_placeholder(sql: &str) -> usize {
     max
 }
 
-fn parse_expr(sql: &str) -> Result<Expr, String> {
+pub fn parse_expr(sql: &str) -> Result<Expr, String> {
     Parser::new(&PostgreSqlDialect {})
         .try_with_sql(sql)
         .and_then(|mut p| p.parse_expr())
         .map_err(|e| e.to_string())
+}
+
+pub fn parse_query(sql: &str) -> Result<Box<ast::Query>, String> {
+    Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(sql)
+        .and_then(|mut p| p.parse_query())
+        .map_err(|e| e.to_string())
+}
+
+/// A relation's name without its schema, as SQLite takes it.
+fn bare_name(o: &ObjectName) -> String {
+    o.0.last().map(ToString::to_string).unwrap_or_default()
+}
+
+/// The name as Postgres keeps it: lower case unless quoted.
+fn relation_name(o: &ObjectName) -> String {
+    match o.0.last() {
+        Some(ObjectNamePart::Identifier(i)) if i.quote_style.is_some() => i.value.clone(),
+        Some(ObjectNamePart::Identifier(i)) => i.value.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// The table a FROM item names, None when it is something else.
+pub fn relation(tf: &ast::TableFactor) -> Option<String> {
+    match tf {
+        ast::TableFactor::Table { name, args: None, .. } => Some(object_text(name)),
+        _ => None,
+    }
+}
+
+/// The quoted name of a table or view of bucketdb's own.
+fn hidden(prefix: &str, name: &str) -> String {
+    Ident::with_quote('"', format!("{prefix}{name}")).to_string()
+}
+
+/// A sequence is a table of one row: funcs.rs moves it in nextval().
+fn create_sequence(stmt: &Statement) -> Result<Plan, String> {
+    use ast::SequenceOptions as O;
+    let Statement::CreateSequence {
+        if_not_exists,
+        name,
+        sequence_options,
+        ..
+    } = stmt
+    else {
+        return Err("not a sequence".into());
+    };
+    let number = |e: &Expr| e.to_string().replace(' ', "").parse::<i64>().map_err(|e| e.to_string());
+    let (mut start, mut step, mut min, mut max, mut cycle) = (None, 1, None, None, false);
+    for o in sequence_options {
+        match o {
+            O::IncrementBy(e, _) => step = number(e)?,
+            O::StartWith(e, _) => start = Some(number(e)?),
+            O::MinValue(Some(e)) => min = Some(number(e)?),
+            O::MaxValue(Some(e)) => max = Some(number(e)?),
+            O::Cycle(no) => cycle = !no,
+            _ => {}
+        }
+    }
+    if step == 0 {
+        return Err("INCREMENT must not be zero".into());
+    }
+    let (low, high) = if step > 0 { (1, i64::MAX) } else { (i64::MIN + 1, -1) };
+    let (min, max) = (min.unwrap_or(low), max.unwrap_or(high));
+    let start = start.unwrap_or(if step > 0 { min } else { max });
+    let exists = if *if_not_exists { "IF NOT EXISTS " } else { "" };
+    Ok(Plan::Batch {
+        sqls: vec![format!(
+            "CREATE TABLE {exists}{} AS SELECT {start} AS last, 0 AS called, {step} AS step, {min} AS min, \
+             {max} AS max, {} AS cycle",
+            hidden(SEQUENCE, &relation_name(name)),
+            i32::from(cycle)
+        )],
+        tag: "CREATE SEQUENCE",
+    })
+}
+
+/// CREATE FUNCTION ... LANGUAGE sql of one SELECT: kept as a view that says it, for
+/// expr::expand to put in the place of its calls.
+fn create_function(f: &ast::CreateFunction) -> Result<Plan, Refused> {
+    let language = f
+        .language
+        .as_ref()
+        .map_or_else(|| "sql".into(), |l| l.value.to_ascii_lowercase());
+    if language != "sql" {
+        return Err(unsupported(format!(
+            "function {}: LANGUAGE {language} is not supported, only sql is",
+            f.name
+        )));
+    }
+    if matches!(f.return_type, Some(ast::FunctionReturnType::SetOf(_))) {
+        return Err(unsupported(format!(
+            "function {}: RETURNS SETOF is not supported",
+            f.name
+        )));
+    }
+    let text = match &f.function_body {
+        Some(ast::CreateFunctionBody::AsBeforeOptions { body, .. } | ast::CreateFunctionBody::AsAfterOptions(body)) => {
+            match body {
+                Expr::Value(v) => v.value.clone().into_string(),
+                _ => None,
+            }
+        }
+        Some(ast::CreateFunctionBody::Return(e)) => Some(format!("SELECT {e}")),
+        _ => None,
+    };
+    let refused = || {
+        unsupported(format!(
+            "function {}: only a body of one SELECT of one value is supported",
+            f.name
+        ))
+    };
+    let text = text.ok_or_else(refused)?;
+    let parsed = parse(&text).map_err(|e| ("42601", e))?;
+    let [Statement::Query(q)] = parsed.as_slice() else {
+        return Err(refused());
+    };
+    let ast::SetExpr::Select(sel) = q.body.as_ref() else {
+        return Err(refused());
+    };
+    let [ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. }] = sel.projection.as_slice()
+    else {
+        return Err(refused());
+    };
+    let body = if sel.from.is_empty() && sel.selection.is_none() {
+        e.to_string()
+    } else {
+        format!("({q})")
+    };
+    let args: Vec<String> = f
+        .args
+        .iter()
+        .flatten()
+        .map(|a| a.name.as_ref().map(|n| n.value.clone()).unwrap_or_default())
+        .collect();
+    let strict = matches!(
+        f.called_on_null,
+        Some(ast::FunctionCalledOnNull::Strict | ast::FunctionCalledOnNull::ReturnsNullOnNullInput)
+    );
+    let view = hidden(FUNCTION, &format!("{}_{}", relation_name(&f.name), args.len()));
+    let def = serde_json::json!({"args": args, "strict": strict, "body": body}).to_string();
+    let mut sqls = vec![format!(
+        "CREATE VIEW {view} AS SELECT '{}' AS def",
+        def.replace('\'', "''")
+    )];
+    if f.or_replace {
+        sqls.insert(0, format!("DROP VIEW IF EXISTS {view}"));
+    }
+    Ok(Plan::Batch {
+        sqls,
+        tag: "CREATE FUNCTION",
+    })
+}
+
+fn drop_function(f: &ast::DropFunction) -> Plan {
+    let exists = if f.if_exists { "IF EXISTS " } else { "" };
+    let sqls = f
+        .func_desc
+        .iter()
+        .map(|d| {
+            let n = d.args.as_ref().map_or(0, Vec::len);
+            let view = hidden(FUNCTION, &format!("{}_{n}", relation_name(&d.name)));
+            format!("DROP VIEW {exists}{view}")
+        })
+        .collect();
+    Plan::Batch {
+        sqls,
+        tag: "DROP FUNCTION",
+    }
+}
+
+/// The parameters that are cast, with the type they are cast to.
+fn cast_params(stmt: &Statement) -> Vec<(usize, u32)> {
+    let mut out = Vec::new();
+    let _ = ast::visit_expressions(stmt, |e: &Expr| {
+        if let Expr::Cast { expr, data_type, .. } = e
+            && let Some(n) = placeholder(expr)
+        {
+            let decl = types::sqlite_decl(&data_type.to_string());
+            out.push((n, types::oid_of_decl(Some(&decl))));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    out
+}
+
+/// n when the expression is `$n`.
+fn placeholder(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Value(v) => match &v.value {
+            Value::Placeholder(p) => p.strip_prefix('$')?.parse().ok(),
+            _ => None,
+        },
+        Expr::Nested(e) => placeholder(e),
+        _ => None,
+    }
 }
 
 /// The types of a query's select list, as far as they are known; none after a `*`,
@@ -284,38 +596,96 @@ fn result_types(stmt: &Statement) -> Vec<Option<ResultType>> {
 }
 
 fn result_type(e: &Expr) -> Option<ResultType> {
-    let column = |e: &Expr| match e {
-        Expr::Identifier(i) => Some(i.value.clone()),
-        Expr::CompoundIdentifier(v) => v.last().map(|i| i.value.clone()),
-        _ => None,
-    };
+    use ast::BinaryOperator as B;
+    let is = |oid| Some(ResultType::Is(oid));
+    let typed = |e: &Expr| result_type(e).or_else(|| column_name(e).map(ResultType::Column));
     match e {
         Expr::Nested(inner) => result_type(inner),
-        Expr::Cast { data_type, .. } => match cast_target(data_type)? {
-            "INTEGER" => Some(ResultType::Is(types::INT8)),
-            "REAL" => Some(ResultType::Is(types::oid_of_decl(Some(&types::sqlite_decl(
-                &data_type.to_string(),
-            ))))),
+        Expr::Value(v) => match &v.value {
+            Value::Boolean(_) => is(types::BOOL),
+            Value::Number(n, _) if n.parse::<i32>().is_ok() => is(types::INT4),
+            Value::Number(n, _) if n.parse::<i64>().is_ok() => is(types::INT8),
+            Value::Number(..) => is(types::NUMERIC),
             _ => None,
         },
+        Expr::UnaryOp { op, expr } => match op {
+            ast::UnaryOperator::Not => is(types::BOOL),
+            ast::UnaryOperator::Minus | ast::UnaryOperator::Plus => typed(expr),
+            _ => None,
+        },
+        Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..)
+        | Expr::In { .. }
+        | Expr::Between { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
+        | Expr::AnyOp { .. }
+        | Expr::Exists { .. } => is(types::BOOL),
+        Expr::BinaryOp { left, op, right } => match op {
+            B::Eq
+            | B::NotEq
+            | B::Lt
+            | B::LtEq
+            | B::Gt
+            | B::GtEq
+            | B::And
+            | B::Or
+            | B::AtArrow
+            | B::ArrowAt
+            | B::Question
+            | B::QuestionAnd
+            | B::QuestionPipe
+            | B::PGRegexMatch
+            | B::PGRegexIMatch
+            | B::PGRegexNotMatch
+            | B::PGRegexNotIMatch => is(types::BOOL),
+            B::Arrow | B::HashArrow => is(types::JSONB),
+            // A timestamp moved by an interval.
+            B::Plus | B::Minus if matches!(right.as_ref(), Expr::Interval(_)) => typed(left),
+            B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo => {
+                Some(ResultType::Math(Box::new(typed(left)?), Box::new(typed(right)?)))
+            }
+            _ => None,
+        },
+        Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => conditions
+            .iter()
+            .map(|c| &c.result)
+            .chain(else_result.as_deref())
+            .find_map(typed),
+        Expr::Subquery(q) => match q.body.as_ref() {
+            ast::SetExpr::Select(s) => match s.projection.first()? {
+                ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => typed(e),
+                _ => None,
+            },
+            _ => None,
+        },
+        Expr::Cast { data_type, .. } => is(types::oid_of_decl(Some(&types::sqlite_decl(&data_type.to_string())))),
+        Expr::TypedString(t) => is(types::oid_of_decl(Some(&types::sqlite_decl(&t.data_type.to_string())))),
+        Expr::Extract { .. } => is(types::NUMERIC),
         Expr::Function(f) => {
-            let ast::FunctionArguments::List(list) = &f.args else {
-                return None;
-            };
-            let args: Vec<&Expr> = list
-                .args
-                .iter()
-                .filter_map(|a| match a {
-                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
-                    _ => None,
-                })
-                .collect();
+            let args = expr::args(f);
             match object_text(&f.name).to_ascii_lowercase().as_str() {
-                "count" => Some(ResultType::Is(types::INT8)),
-                "coalesce" => args.iter().find_map(|a| result_type(a)),
+                "count" | "nextval" | "currval" | "setval" | "row_number" | "rank" | "dense_rank" => is(types::INT8),
+                "now" | "current_timestamp" | "date_trunc" => is(types::TIMESTAMPTZ),
+                "current_date" => is(types::DATE),
+                "percentile_cont" | "random" => is(types::FLOAT8),
+                "bool_or" | "bool_and" | "every" => is(types::BOOL),
+                "jsonb_set" | "jsonb_build_object" | "jsonb_build_array" | "jsonb_agg" => is(types::JSONB),
+                "json_build_object" | "json_build_array" | "json_agg" => is(types::JSON),
+                "coalesce" | "greatest" | "least" | "nullif" => args.into_iter().find_map(typed),
                 name @ ("min" | "max" | "sum" | "avg") => {
                     let [arg] = args.as_slice() else { return None };
-                    let col = column(arg)?;
+                    let col = column_name(arg)?;
                     Some(match name {
                         "sum" => ResultType::Sum(col),
                         "avg" => ResultType::Avg(col),
@@ -330,7 +700,7 @@ fn result_type(e: &Expr) -> Option<ResultType> {
 }
 
 /// The SQLite type a cast goes to, None to keep the value as it is.
-fn cast_target(dt: &DataType) -> Option<&'static str> {
+pub fn cast_target(dt: &DataType) -> Option<&'static str> {
     let t = dt.to_string().to_ascii_uppercase();
     let base = t.split('(').next().unwrap_or("").trim();
     match base {
@@ -359,6 +729,15 @@ fn pg_name(e: &Expr) -> Option<String> {
         }),
         Expr::Nested(inner) => pg_name(inner),
         _ => Some("?column?".into()),
+    }
+}
+
+/// The name a select-list item's column has.
+pub fn output_name(item: &ast::SelectItem) -> String {
+    match item {
+        ast::SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
+        ast::SelectItem::UnnamedExpr(e) => pg_name(e).or_else(|| column_name(e)).unwrap_or_default(),
+        _ => String::new(),
     }
 }
 
@@ -391,61 +770,6 @@ fn regclass_names(q: &mut ast::Query) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// `~`, `~*`, `!~`, `!~*`, also as `OPERATOR(pg_catalog.~)`: (negated, case-insensitive).
-fn regex_op(op: &ast::BinaryOperator) -> Option<(bool, bool)> {
-    use ast::BinaryOperator as B;
-    match op {
-        B::PGRegexMatch => Some((false, false)),
-        B::PGRegexIMatch => Some((false, true)),
-        B::PGRegexNotMatch => Some((true, false)),
-        B::PGRegexNotIMatch => Some((true, true)),
-        B::PGCustomBinaryOperator(v) => match v.last()?.as_str() {
-            "~" => Some((false, false)),
-            "~*" => Some((false, true)),
-            "!~" => Some((true, false)),
-            "!~*" => Some((true, true)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// The catalog functions psql calls, as SQL over the catalog views (funcs::CATALOG);
-/// `pg_catalog.f` is f. None leaves the call as it is.
-fn catalog_call(f: &mut ast::Function) -> Option<String> {
-    if f.name.0.len() == 2
-        && matches!(&f.name.0[0], ObjectNamePart::Identifier(s) if s.value.eq_ignore_ascii_case("pg_catalog"))
-    {
-        f.name.0.remove(0);
-    }
-    let ObjectNamePart::Identifier(name) = f.name.0.last()? else {
-        return None;
-    };
-    let args: Vec<String> = match &f.args {
-        ast::FunctionArguments::List(l) => l.args.iter().map(ToString::to_string).collect(),
-        _ => vec![],
-    };
-    let arg = |i: usize| args.get(i).cloned().unwrap_or_else(|| "NULL".into());
-    Some(match name.value.to_ascii_lowercase().as_str() {
-        "pg_table_is_visible" | "pg_relation_is_publishable" => "1".into(),
-        "pg_get_userbyid" => "'postgres'".into(),
-        "pg_encoding_to_char" => "'UTF8'".into(),
-        "pg_get_expr" | "pg_partition_ancestors" => arg(0),
-        "pg_get_indexdef" => format!(
-            "pg_lookup('SELECT indexdef FROM pg_bucketdb_index WHERE oid = ?', {})",
-            arg(0)
-        ),
-        "pg_get_constraintdef" => format!(
-            "pg_lookup('SELECT condef FROM pg_constraint WHERE oid = ?', {})",
-            arg(0)
-        ),
-        "obj_description" | "col_description" | "shobj_description" => "NULL".into(),
-        // There are no arrays: psql joins role arrays of row policies, which are none.
-        "array_to_string" | "pg_get_statisticsobjdef_columns" | "pg_get_triggerdef" => "NULL".into(),
-        _ => return None,
-    })
 }
 
 /// A table is never partitioned: `pg_partition_ancestors(x) [WITH ORDINALITY] AS a
@@ -500,11 +824,12 @@ impl ast::VisitorMut for NoPartitions {
     }
 }
 
-fn rewrite(stmt: &mut Statement) -> Result<(), String> {
+/// Rewrites the statement for SQLite; the types of its select list, read on the way.
+fn rewrite(stmt: &mut Statement, catalog: &mut Catalog<'_>) -> Result<Vec<Option<ResultType>>, Refused> {
     let _ = ast::VisitMut::visit(stmt, &mut NoPartitions);
     if let Statement::Query(q) = stmt {
         name_columns(q);
-        regclass_names(q)?;
+        regclass_names(q).map_err(unsupported)?;
     }
     let _ = visit_relations_mut(stmt, |name: &mut ObjectName| {
         if name.0.len() == 2
@@ -528,71 +853,28 @@ fn rewrite(stmt: &mut Statement) -> Result<(), String> {
         ControlFlow::<()>::Continue(())
     });
 
-    let mut err = None;
-    let _ = visit_expressions_mut(stmt, |e: &mut Expr| {
-        match e {
-            Expr::Cast {
-                kind, expr, data_type, ..
-            } => match cast_target(data_type) {
-                Some("BOOLEAN") => match parse_expr(&format!("pg_bool({expr})")) {
-                    Ok(x) => *e = x,
-                    Err(m) => err = Some(m),
-                },
-                Some(t) => {
-                    *kind = CastKind::Cast;
-                    *data_type = DataType::Custom(ObjectName::from(vec![Ident::new(t)]), vec![]);
-                }
-                None => *e = Expr::Nested(expr.clone()),
-            },
-            Expr::ILike {
-                negated,
-                expr,
-                pattern,
-                escape_char,
-                ..
-            } => {
-                let not = if *negated { "NOT " } else { "" };
-                let esc = escape_char.as_ref().map(|c| format!(" ESCAPE {c}")).unwrap_or_default();
-                match parse_expr(&format!("lower({expr}) {not}LIKE lower({pattern}){esc}")) {
-                    Ok(x) => *e = x,
-                    Err(m) => err = Some(m),
-                }
-            }
-            // SQLite's collations are not Postgres': the default it is.
-            Expr::Collate { expr, .. } => *e = Expr::Nested(expr.clone()),
-            Expr::BinaryOp { left, op, right } => {
-                if let Some((negated, ci)) = regex_op(op) {
-                    let not = if negated { "NOT " } else { "" };
-                    match parse_expr(&format!("{not}pg_regex({left}, {right}, {})", i32::from(ci))) {
-                        Ok(x) => *e = x,
-                        Err(m) => err = Some(m),
-                    }
-                }
-            }
-            // x = ANY(list): the catalogs keep lists as text ('{a,b}', int2vector's '1 2').
-            Expr::AnyOp {
-                left,
-                compare_op: ast::BinaryOperator::Eq,
-                right,
-                ..
-            } => match parse_expr(&format!("pg_any({left}, {right})")) {
-                Ok(x) => *e = x,
-                Err(m) => err = Some(m),
-            },
-            Expr::Function(f) => {
-                if let Some(sql) = catalog_call(f) {
-                    match parse_expr(&sql) {
-                        Ok(x) => *e = Expr::Nested(Box::new(x)),
-                        Err(m) => err = Some(m),
-                    }
-                }
-            }
-            _ => {}
-        }
+    expr::expand(stmt, catalog).map_err(unsupported)?;
+    let types = result_types(stmt);
+    let mut tables = Vec::new();
+    let _ = ast::visit_relations(stmt, |name: &ObjectName| {
+        tables.push(object_text(name));
         ControlFlow::<()>::Continue(())
     });
-    if let Some(m) = err {
-        return Err(m);
+    expr::literals(stmt, catalog, &tables)?;
+    query::write(stmt).map_err(unsupported)?;
+    let mut queries = query::Queries { catalog, error: None };
+    let _ = ast::VisitMut::visit(stmt, &mut queries);
+    if let Some(m) = queries.error {
+        return Err(unsupported(m));
+    }
+    let mut exprs = expr::Exprs {
+        catalog,
+        tables,
+        error: None,
+    };
+    let _ = ast::VisitMut::visit(stmt, &mut exprs);
+    if let Some(m) = exprs.error {
+        return Err(unsupported(m));
     }
 
     match stmt {
@@ -606,10 +888,15 @@ fn rewrite(stmt: &mut Statement) -> Result<(), String> {
             ci.include.clear();
             ci.with.clear();
             ci.nulls_distinct = None;
+            for c in &mut ci.columns {
+                // gin_trgm_ops and the like: every index here is a B-tree.
+                c.operator_class = None;
+                c.column.options.nulls_first = None;
+            }
         }
         _ => {}
     }
-    Ok(())
+    Ok(types)
 }
 
 /// Postgres column types to the decls bucketdb keeps, and a serial key to SQLite's
@@ -672,12 +959,13 @@ fn parenthesize_default(col: &mut ast::ColumnDef) {
 }
 
 /// ALTER TABLE: SQLite adds, renames and drops columns. A column's type or default
-/// has no ALTER in SQLite; its type is only the name its OID comes from, so those
-/// become no-ops. NOT NULL changes would change what the table accepts: refused.
-fn alter_table(at: &mut ast::AlterTable) -> Result<bool, String> {
-    let mut all_noop = !at.operations.is_empty();
-    for op in &mut at.operations {
-        match op {
+/// has no ALTER in SQLite; its type is only the name its OID comes from, so those are
+/// left out, as is a column that is there already under IF NOT EXISTS. NOT NULL changes
+/// would change what the table accepts: refused.
+fn alter_table(at: &mut ast::AlterTable, catalog: &mut Catalog<'_>) -> Result<(), String> {
+    let mut kept = Vec::new();
+    for mut op in std::mem::take(&mut at.operations) {
+        match &mut op {
             // SQLite has no ADD CONSTRAINT: a foreign key or a check added afterwards is
             // not enforced (one in CREATE TABLE is).
             ast::AlterTableOperation::AddConstraint { constraint, .. }
@@ -687,24 +975,64 @@ fn alter_table(at: &mut ast::AlterTable) -> Result<bool, String> {
                     "bucketdb: {constraint} on {} is not enforced: SQLite adds constraints only in CREATE TABLE",
                     at.name
                 );
+                continue;
             }
-            ast::AlterTableOperation::AddColumn { column_def, .. } => {
-                all_noop = false;
+            ast::AlterTableOperation::AddColumn {
+                column_def,
+                if_not_exists,
+                ..
+            } => {
+                let table = object_text(&at.name);
+                let table = table.strip_prefix("public.").unwrap_or(&table);
+                let name = &column_def.name.value;
+                let there = catalog.columns(table).iter().any(|c| c.name.eq_ignore_ascii_case(name));
+                if std::mem::take(if_not_exists) && there {
+                    continue;
+                }
                 map_column(column_def);
                 parenthesize_default(column_def);
+                // SQLite adds a generated column only as VIRTUAL: the same value, worked
+                // out when read (an index on it keeps it).
+                for o in &mut column_def.options {
+                    if let ColumnOption::Generated {
+                        generation_expr: Some(_),
+                        generation_expr_mode,
+                        ..
+                    } = &mut o.option
+                    {
+                        *generation_expr_mode = Some(ast::GeneratedExpressionMode::Virtual);
+                    }
+                }
+            }
+            ast::AlterTableOperation::DropColumn {
+                if_exists,
+                column_names,
+                ..
+            } if *if_exists => {
+                *if_exists = false;
+                let table = object_text(&at.name);
+                let table = table.strip_prefix("public.").unwrap_or(&table);
+                let cols = catalog.columns(table);
+                column_names.retain(|n| cols.iter().any(|c| c.name.eq_ignore_ascii_case(&n.value)));
+                if column_names.is_empty() {
+                    continue;
+                }
             }
             ast::AlterTableOperation::AlterColumn { column_name, op } => match op {
                 ast::AlterColumnOperation::SetDataType { .. }
                 | ast::AlterColumnOperation::SetDefault { .. }
                 | ast::AlterColumnOperation::DropDefault => {
                     log::debug!("bucketdb: ALTER COLUMN {column_name} {op} kept as a no-op");
+                    continue;
                 }
                 _ => return Err(format!("ALTER COLUMN {column_name} {op} is not supported")),
             },
-            _ => all_noop = false,
+            _ => {}
         }
+        kept.push(op);
     }
-    Ok(all_noop)
+    at.operations = kept;
+    Ok(())
 }
 
 fn is_integer(pg: &str) -> bool {
@@ -718,26 +1046,14 @@ fn is_integer(pg: &str) -> bool {
 /// $m`, an INSERT's column list against its VALUES, an UPDATE's SET.
 fn param_columns(stmt: &Statement) -> Vec<Option<String>> {
     let mut found: HashMap<usize, String> = HashMap::new();
-    let ph = |e: &Expr| -> Option<usize> {
-        match e {
-            Expr::Value(v) => match &v.value {
-                Value::Placeholder(p) => p.strip_prefix('$')?.parse().ok(),
-                _ => None,
-            },
-            _ => None,
-        }
-    };
-    let col = |e: &Expr| -> Option<String> {
-        match e {
-            Expr::Identifier(i) => Some(i.value.clone()),
-            Expr::CompoundIdentifier(v) => v.last().map(|i| i.value.clone()),
-            _ => None,
-        }
-    };
+    let ph = placeholder;
+    let col = column_name;
     let mut s = stmt.clone();
     let _ = visit_expressions_mut(&mut s, |e: &mut Expr| {
         match e {
-            Expr::BinaryOp { left, right, .. } => {
+            Expr::BinaryOp { left, op, right }
+                if !matches!(op, ast::BinaryOperator::Arrow | ast::BinaryOperator::StringConcat) =>
+            {
                 if let (Some(c), Some(n)) = (col(left), ph(right)) {
                     found.entry(n).or_insert(c);
                 } else if let (Some(n), Some(c)) = (ph(left), col(right)) {
@@ -770,35 +1086,82 @@ fn param_columns(stmt: &Statement) -> Vec<Option<String>> {
         }
         ControlFlow::<()>::Continue(())
     });
+    let mut assigned = |assignments: &[ast::Assignment]| {
+        for a in assignments {
+            if let ast::AssignmentTarget::ColumnName(name) = &a.target {
+                let c = object_text(name);
+                stored(&a.value, c.rsplit('.').next().unwrap_or(&c), &mut found);
+            }
+        }
+    };
     match stmt {
         Statement::Insert(ins) => {
-            let cols: Vec<String> = ins.columns.iter().map(object_text).collect();
-            if let Some(src) = &ins.source
-                && let ast::SetExpr::Values(v) = src.body.as_ref()
+            if let Some(ast::OnInsert::OnConflict(ast::OnConflict {
+                action: ast::OnConflictAction::DoUpdate(up),
+                ..
+            })) = &ins.on
             {
-                for row in &v.rows {
-                    for (i, e) in row.iter().enumerate() {
-                        if let (Some(c), Some(n)) = (cols.get(i), ph(e)) {
-                            found.entry(n).or_insert_with(|| c.clone());
+                assigned(&up.assignments);
+            }
+            let cols: Vec<String> = ins.columns.iter().map(object_text).collect();
+            match ins.source.as_ref().map(|src| src.body.as_ref()) {
+                Some(ast::SetExpr::Values(v)) => {
+                    for (c, e) in v.rows.iter().flat_map(|row| cols.iter().zip(row.iter())) {
+                        stored(e, c, &mut found);
+                    }
+                }
+                Some(ast::SetExpr::Select(select)) => {
+                    for (c, item) in cols.iter().zip(&select.projection) {
+                        if let ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } = item {
+                            stored(e, c, &mut found);
                         }
                     }
                 }
+                _ => {}
             }
         }
-        Statement::Update(up) => {
-            for a in &up.assignments {
-                if let ast::AssignmentTarget::ColumnName(name) = &a.target
-                    && let Some(n) = ph(&a.value)
-                {
-                    let c = object_text(name);
-                    found.entry(n).or_insert(c.rsplit('.').next().unwrap_or(&c).to_string());
-                }
-            }
-        }
+        Statement::Update(up) => assigned(&up.assignments),
         _ => {}
     }
     let max = found.keys().copied().max().unwrap_or(0);
     (1..=max).map(|n| found.get(&n).cloned()).collect()
+}
+
+/// The `$n` whose value a column is given: on its own, or what COALESCE, GREATEST,
+/// LEAST, NULLIF or a CASE comes to.
+fn stored(e: &Expr, column: &str, found: &mut HashMap<usize, String>) {
+    match e {
+        Expr::Nested(e) => stored(e, column, found),
+        Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            for e in conditions.iter().map(|w| &w.result).chain(else_result.as_deref()) {
+                stored(e, column, found);
+            }
+        }
+        Expr::Function(f) => {
+            let name = object_text(&f.name).to_ascii_lowercase();
+            if let ast::FunctionArguments::List(list) = &f.args
+                && matches!(
+                    name.as_str(),
+                    "coalesce" | "greatest" | "least" | "max" | "min" | "nullif"
+                )
+            {
+                for a in &list.args {
+                    if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) = a {
+                        stored(e, column, found);
+                    }
+                }
+            }
+        }
+        e => {
+            if let Some(n) = placeholder(e) {
+                found.entry(n).or_insert_with(|| column.to_string());
+            }
+        }
+    }
 }
 
 /// The tables a statement names, for the declared types of its columns.

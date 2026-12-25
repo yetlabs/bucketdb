@@ -1,8 +1,20 @@
 //! Postgres functions SQLite lacks, as SQLite functions on each connection.
 
-use crate::types;
-use rusqlite::functions::{Context, FunctionFlags};
-use rusqlite::{Connection, Result, ffi, types::ValueRef};
+use crate::catalog::SEQUENCE;
+use crate::time::{self, Interval};
+use crate::{json, types, unaccent};
+use rusqlite::functions::{Aggregate, Context, FunctionFlags};
+use rusqlite::{Connection, Error, OptionalExtension, Result, ffi, types::Value, types::ValueRef};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+
+/// An error with its SQLSTATE, which server.rs reads back from SQLite's message.
+pub fn raise(code: &str, msg: impl std::fmt::Display) -> Error {
+    Error::UserFunctionError(format!("{SQLSTATE}{code}: {msg}").into())
+}
+
+pub const SQLSTATE: &str = "SQLSTATE ";
 
 fn text(ctx: &Context<'_>, i: usize) -> Option<String> {
     match ctx.get_raw(i) {
@@ -189,14 +201,14 @@ CREATE TEMP VIEW pg_bucketdb_index AS
     UNION ALL
     SELECT CAST(t.rowid + 16384 + 1000000 AS INTEGER), t.name || '_pkey', t.name, CAST(t.rowid + 16384 AS INTEGER),
            1, 1, 'pk', p.name, p.cid + 1, 1, '(' || p.name || ')'
-    FROM pg_bucketdb_rel t JOIN pragma_table_info(t.name) p
+    FROM pg_bucketdb_rel t JOIN pragma_table_xinfo(t.name) p
     WHERE t.type = 'table' AND p.pk = 1 AND upper(p.type) = 'INTEGER'
-      AND (SELECT count(*) FROM pragma_table_info(t.name) WHERE pk > 0) = 1
+      AND (SELECT count(*) FROM pragma_table_xinfo(t.name) WHERE pk > 0) = 1
       AND NOT EXISTS (SELECT 1 FROM pragma_index_list(t.name) WHERE origin = 'pk'));
 CREATE TEMP VIEW pg_class AS
   SELECT CAST(m.rowid + 16384 AS INTEGER) AS oid, m.name AS relname, 2200 AS relnamespace,
          CASE m.type WHEN 'table' THEN 'r' ELSE 'v' END AS relkind, CASE m.type WHEN 'table' THEN 2 ELSE 0 END AS relam,
-         (SELECT count(*) FROM pragma_table_info(m.name)) AS relnatts,
+         (SELECT count(*) FROM pragma_table_xinfo(m.name)) AS relnatts,
          EXISTS (SELECT 1 FROM pg_bucketdb_index i WHERE i.tablename = m.name) AS relhasindex,
          10 AS relowner, 0 AS reltablespace, -1 AS reltuples, 0 AS relpages, 0 AS relchecks, 0 AS relhasrules,
          -- Postgres keeps foreign keys as triggers; psql looks for them only then.
@@ -250,11 +262,11 @@ CREATE TEMP VIEW pg_attribute AS
          p.dflt_value IS NOT NULL AS atthasdef, '' AS attidentity, '' AS attgenerated, 0 AS attcollation,
          -1 AS attstattarget, 'x' AS attstorage, '' AS attcompression, 1 AS attislocal, 0 AS attinhcount,
          NULL AS attfdwoptions
-  FROM pg_class c JOIN pragma_table_info(c.relname) p WHERE c.relkind IN ('r', 'v');
+  FROM pg_class c JOIN pragma_table_xinfo(c.relname) p WHERE c.relkind IN ('r', 'v');
 CREATE TEMP VIEW pg_attrdef AS
   SELECT CAST(4000000 + c.oid * 100 + p.cid AS INTEGER) AS oid, c.oid AS adrelid, p.cid + 1 AS adnum,
          p.dflt_value AS adbin
-  FROM pg_class c JOIN pragma_table_info(c.relname) p WHERE c.relkind = 'r' AND p.dflt_value IS NOT NULL;
+  FROM pg_class c JOIN pragma_table_xinfo(c.relname) p WHERE c.relkind = 'r' AND p.dflt_value IS NOT NULL;
 CREATE TEMP VIEW pg_collation AS SELECT 100 AS oid, 'default' AS collname, 11 AS collnamespace;
 CREATE TEMP VIEW pg_description AS
   SELECT NULL AS objoid, NULL AS classoid, NULL AS objsubid, NULL AS description WHERE 0;
@@ -300,11 +312,11 @@ CREATE TEMP VIEW information_schema_columns AS
          pg_num_scale(p.type) AS numeric_scale,
          CASE WHEN pg_udt_name(p.type) LIKE 'timestamp%' THEN 6 END AS datetime_precision,
          NULL AS identity_increment
-  FROM pg_bucketdb_rel m JOIN pragma_table_info(m.name) p WHERE m.type = 'table';
+  FROM pg_bucketdb_rel m JOIN pragma_table_xinfo(m.name) p WHERE m.type = 'table';
 CREATE TEMP VIEW information_schema_table_constraints AS
   SELECT current_database() AS constraint_catalog, 'public' AS constraint_schema, m.name || '_pkey' AS constraint_name,
          current_database() AS table_catalog, 'public' AS table_schema, m.name AS table_name, 'PRIMARY KEY' AS constraint_type
-  FROM pg_bucketdb_rel m WHERE m.type = 'table' AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE pk > 0)
+  FROM pg_bucketdb_rel m WHERE m.type = 'table' AND EXISTS (SELECT 1 FROM pragma_table_xinfo(m.name) WHERE pk > 0)
   UNION ALL
   SELECT current_database(), 'public', json_extract(j.value, '$[0]'), current_database(), 'public', m.name,
          json_extract(j.value, '$[1]')
@@ -313,7 +325,7 @@ CREATE TEMP VIEW information_schema_table_constraints AS
 CREATE TEMP VIEW information_schema_constraint_column_usage AS
   SELECT current_database() AS constraint_catalog, 'public' AS constraint_schema, current_database() AS table_catalog,
          'public' AS table_schema, m.name AS table_name, p.name AS column_name, m.name || '_pkey' AS constraint_name
-  FROM pg_bucketdb_rel m JOIN pragma_table_info(m.name) p WHERE m.type = 'table' AND p.pk > 0
+  FROM pg_bucketdb_rel m JOIN pragma_table_xinfo(m.name) p WHERE m.type = 'table' AND p.pk > 0
   UNION ALL
   SELECT current_database(), 'public', current_database(), 'public', m.name, ii.name, il.name
   FROM pg_bucketdb_rel m JOIN pragma_index_list(m.name) il JOIN pragma_index_info(il.name) ii
@@ -489,6 +501,13 @@ pub fn register(conn: &Connection, database: &str) -> Result<()> {
             .map_err(|e| rusqlite::Error::UserFunctionError(format!("invalid regular expression: {e}").into()))?;
         Ok(Some(re.is_match(&s)))
     })?;
+    text_functions(conn)?;
+    json_functions(conn)?;
+    time_functions(conn)?;
+    sequence_functions(conn)?;
+    for (name, exact) in [("pg_percentile_cont", false), ("pg_percentile_disc", true)] {
+        conn.create_aggregate_function(name, 3, det, Percentile { exact })?;
+    }
     conn.create_scalar_function("gen_random_uuid", 0, flags, |_| {
         let mut b = [0u8; 16];
         // SAFETY: SQLite fills the 16 bytes handed to it.
@@ -506,6 +525,337 @@ pub fn register(conn: &Connection, database: &str) -> Result<()> {
         ))
     })?;
     Ok(())
+}
+
+const DET: FunctionFlags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DETERMINISTIC);
+
+/// A function of texts that is NULL when any of them is.
+fn strict<const N: usize, T: rusqlite::ToSql>(
+    conn: &Connection,
+    name: &str,
+    f: impl Fn([String; N]) -> Result<T> + Send + 'static,
+) -> Result<()> {
+    conn.create_scalar_function(name, N as i32, DET, move |ctx| {
+        let mut args = [const { String::new() }; N];
+        for (i, a) in args.iter_mut().enumerate() {
+            match text(ctx, i) {
+                Some(s) => *a = s,
+                None => return Ok(Value::Null),
+            }
+        }
+        match f(args)?.to_sql()? {
+            rusqlite::types::ToSqlOutput::Owned(v) => Ok(v),
+            rusqlite::types::ToSqlOutput::Borrowed(v) => Ok(owned(v)),
+            _ => Ok(Value::Null),
+        }
+    })
+}
+
+fn owned(v: ValueRef<'_>) -> Value {
+    Value::try_from(v).unwrap_or(Value::Null)
+}
+
+/// Numbers before texts, each in its order, as max() and min() compare.
+fn order(a: ValueRef<'_>, b: ValueRef<'_>) -> Ordering {
+    let number = |v| match v {
+        ValueRef::Integer(n) => Some(n as f64),
+        ValueRef::Real(f) => Some(f),
+        _ => None,
+    };
+    match (a, b) {
+        (ValueRef::Integer(x), ValueRef::Integer(y)) => x.cmp(&y),
+        (ValueRef::Text(x) | ValueRef::Blob(x), ValueRef::Text(y) | ValueRef::Blob(y)) => x.cmp(y),
+        _ => match (number(a), number(b)) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
+    }
+}
+
+fn text_functions(conn: &Connection) -> Result<()> {
+    // SQLite's lower() and upper() know ASCII only.
+    strict(conn, "pg_lower", |[s]: [String; 1]| Ok(s.to_lowercase()))?;
+    strict(conn, "pg_upper", |[s]: [String; 1]| Ok(s.to_uppercase()))?;
+    strict(conn, "unaccent", |[s]: [String; 1]| Ok(unaccent::unaccent(&s)))?;
+    // With a dictionary named: there is the one.
+    strict(conn, "unaccent", |[_, s]: [String; 2]| Ok(unaccent::unaccent(&s)))?;
+    strict(conn, "pg_uuid", |[s]: [String; 1]| {
+        types::uuid(&s).ok_or_else(|| raise("22P02", format!("invalid input syntax for type uuid: \"{s}\"")))
+    })?;
+    strict(conn, "split_part", |[s, sep, n]: [String; 3]| {
+        let n: i64 = n.parse().unwrap_or(0);
+        let parts: Vec<&str> = if sep.is_empty() {
+            vec![&s]
+        } else {
+            s.split(&sep).collect()
+        };
+        let i = match n {
+            0 => return Err(raise("22023", "field position must not be zero")),
+            n if n > 0 => n - 1,
+            n => parts.len() as i64 + n,
+        };
+        Ok(usize::try_from(i)
+            .ok()
+            .and_then(|i| parts.get(i))
+            .copied()
+            .unwrap_or_default()
+            .to_string())
+    })?;
+    // Unlike SQLite's max(a, b) and min(a, b), a NULL is passed over.
+    for (name, want) in [("greatest", Ordering::Greater), ("least", Ordering::Less)] {
+        conn.create_scalar_function(name, -1, DET, move |ctx| {
+            let mut best = ValueRef::Null;
+            for i in 0..ctx.len() {
+                let v = ctx.get_raw(i);
+                if v != ValueRef::Null && (best == ValueRef::Null || order(v, best) == want) {
+                    best = v;
+                }
+            }
+            Ok(owned(best))
+        })?;
+    }
+    conn.create_scalar_function("pg_random", 0, FunctionFlags::SQLITE_UTF8, |_| {
+        let mut b = [0u8; 8];
+        // SAFETY: SQLite fills the 8 bytes handed to it.
+        unsafe { ffi::sqlite3_randomness(8, b.as_mut_ptr().cast()) };
+        // 53 bits, as many as a double holds.
+        Ok((u64::from_ne_bytes(b) >> 11) as f64 / (1u64 << 53) as f64)
+    })
+}
+
+fn json_functions(conn: &Connection) -> Result<()> {
+    strict(conn, "pg_jsonb", |[s]: [String; 1]| json::parse(&s).map(|_| s))?;
+    strict(conn, "pg_json_contains", |[a, b]: [String; 2]| {
+        Ok(json::contains(&json::parse(&a)?, &json::parse(&b)?))
+    })?;
+    strict(conn, "pg_json_exists", |[a, k]: [String; 2]| {
+        Ok(json::exists(&json::parse(&a)?, &k))
+    })?;
+    strict(conn, "pg_json_exists_any", |[a, keys]: [String; 2]| {
+        let a = json::parse(&a)?;
+        Ok(json::text_array(&keys).iter().any(|k| json::exists(&a, k)))
+    })?;
+    strict(conn, "pg_json_exists_all", |[a, keys]: [String; 2]| {
+        let a = json::parse(&a)?;
+        Ok(json::text_array(&keys).iter().all(|k| json::exists(&a, k)))
+    })?;
+    strict(conn, "pg_json_concat", |[a, b]: [String; 2]| {
+        Ok(json::concat(json::parse(&a)?, json::parse(&b)?).to_string())
+    })?;
+    strict(conn, "pg_json_unquote", |[s]: [String; 1]| json::unquote(&s))?;
+    strict(conn, "pg_json_typeof", |[s]: [String; 1]| {
+        Ok(json::type_of(&json::parse(&s)?))
+    })?;
+    strict(conn, "pg_json_path", |[a, path]: [String; 2]| {
+        let a = json::parse(&a)?;
+        Ok(json::path(&a, &json::text_array(&path)).map(ToString::to_string))
+    })?;
+    conn.create_scalar_function("pg_json_delete", 2, DET, |ctx| {
+        let (Some(a), Some(k)) = (text(ctx, 0), text(ctx, 1)) else {
+            return Ok(None);
+        };
+        let index = match ctx.get_raw(1) {
+            ValueRef::Integer(i) => Some(i),
+            _ => None,
+        };
+        Ok(Some(json::delete(json::parse(&a)?, &k, index)?.to_string()))
+    })?;
+    conn.create_scalar_function("pg_json_set", -1, DET, |ctx| {
+        if ctx.len() < 3 {
+            return Err(raise("42883", "jsonb_set takes a value, a path and a new value"));
+        }
+        let (Some(a), Some(path), Some(new)) = (text(ctx, 0), text(ctx, 1), text(ctx, 2)) else {
+            return Ok(None);
+        };
+        let create = ctx.len() < 4 || ctx.get::<i64>(3)? != 0;
+        let mut a = json::parse(&a)?;
+        json::set(&mut a, &json::text_array(&path), json::parse(&new)?, create);
+        Ok(Some(a.to_string()))
+    })
+}
+
+fn time_functions(conn: &Connection) -> Result<()> {
+    strict(conn, "pg_timestamp", |[s]: [String; 1]| {
+        time::timestamp(&s).map(types::ts_text)
+    })?;
+    strict(conn, "pg_date", |[s]: [String; 1]| {
+        Ok(time::timestamp(&s)?.format("%Y-%m-%d").to_string())
+    })?;
+    strict(conn, "date_trunc", |[field, t]: [String; 2]| {
+        time::trunc(&field, time::timestamp(&t)?).map(types::ts_text)
+    })?;
+    strict(conn, "pg_extract", |[field, v]: [String; 2]| time::extract(&field, &v))?;
+    strict(conn, "pg_interval", |[s]: [String; 1]| {
+        Ok(Interval::parse(&s)?.to_string())
+    })?;
+    strict(conn, "pg_interval_mul", |[iv, n]: [String; 2]| {
+        let n: f64 = n.parse().map_err(|_| {
+            raise(
+                "22P02",
+                format!("invalid input syntax for type double precision: \"{n}\""),
+            )
+        })?;
+        Ok(Interval::parse(&iv)?.times(n).to_string())
+    })?;
+    strict(conn, "pg_time_add", |[a, b, sign]: [String; 3]| {
+        time::add(&a, &b, sign.parse().unwrap_or(1))
+    })?;
+    strict(conn, "pg_time_diff", |[a, b]: [String; 2]| {
+        let between = Interval::between(time::timestamp(&a)?, time::timestamp(&b)?);
+        // Two dates are apart a number of days, not an interval.
+        Ok(if a.len() == 10 && b.len() == 10 {
+            Value::Integer(between.whole_days())
+        } else {
+            Value::Text(between.to_string())
+        })
+    })
+}
+
+/// nextval() and its like. In a transaction the sequence moves with it: a rollback
+/// gives the numbers back, where Postgres would leave a gap.
+fn sequence_functions(conn: &Connection) -> Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8;
+    let table = |ctx: &Context<'_>| -> Result<(String, String)> {
+        let given = text(ctx, 0).ok_or_else(|| raise("22004", "the sequence's name is null"))?;
+        let name = given.rsplit('.').next().unwrap_or(&given);
+        let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(quoted) => quoted.to_string(),
+            None => name.to_ascii_lowercase(),
+        };
+        let table = format!("\"{SEQUENCE}{}\"", name.replace('"', "\"\""));
+        Ok((name, table))
+    };
+    let missing = |name: &str, e: Error| {
+        if e.to_string().contains("no such table") {
+            raise("42P01", format!("relation \"{name}\" does not exist"))
+        } else {
+            e
+        }
+    };
+    // What this session took last from each.
+    let taken = std::sync::Arc::new(Mutex::new(HashMap::<String, i64>::new()));
+    let last = taken.clone();
+    conn.create_scalar_function("nextval", 1, flags, move |ctx| {
+        let (name, table) = table(ctx)?;
+        // SAFETY: the handle is only used here, on the thread running the statement.
+        let db = unsafe { ctx.get_connection()? };
+        let next = "CASE WHEN NOT called THEN last WHEN step > 0 AND last > max - step THEN min
+                    WHEN step < 0 AND last < min - step THEN max ELSE last + step END";
+        let n: Option<i64> = db
+            .query_row(
+                &format!(
+                    "UPDATE {table} SET last = {next}, called = 1
+                     WHERE cycle OR NOT called OR CASE WHEN step > 0 THEN last <= max - step ELSE last >= min - step END
+                     RETURNING last"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| missing(&name, e))?;
+        let n = n.ok_or_else(|| raise("2200H", format!("nextval: reached the limit of sequence \"{name}\"")))?;
+        last.lock().unwrap_or_else(PoisonError::into_inner).insert(name, n);
+        Ok(n)
+    })?;
+    let last = taken.clone();
+    conn.create_scalar_function("currval", 1, flags, move |ctx| {
+        let (name, _) = table(ctx)?;
+        let n = last.lock().unwrap_or_else(PoisonError::into_inner).get(&name).copied();
+        n.ok_or_else(|| {
+            raise(
+                "55000",
+                format!("currval of sequence \"{name}\" is not yet defined in this session"),
+            )
+        })
+    })?;
+    conn.create_scalar_function("setval", -1, flags, move |ctx| {
+        let (name, table) = table(ctx)?;
+        let n: i64 = ctx.get(1)?;
+        let called = ctx.len() < 3 || ctx.get::<i64>(2)? != 0;
+        // SAFETY: as in nextval.
+        let db = unsafe { ctx.get_connection()? };
+        let set = db.execute(
+            &format!("UPDATE {table} SET last = ?1, called = ?2"),
+            rusqlite::params![n, called],
+        );
+        if let Err(e) = set {
+            // A serial key's own: it takes the next after the largest there is, so there
+            // is nothing to set. pg_dump ends with one for each.
+            let serial: bool = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master m JOIN pragma_table_xinfo(m.name) c
+                 WHERE m.type = 'table' AND c.pk = 1 AND c.type = 'INTEGER' AND m.name || '_' || c.name || '_seq' = ?1)",
+                [&name],
+                |r| r.get(0),
+            )?;
+            if !serial {
+                return Err(missing(&name, e));
+            }
+        }
+        if called {
+            taken.lock().unwrap_or_else(PoisonError::into_inner).insert(name, n);
+        }
+        Ok(n)
+    })
+}
+
+/// percentile_cont and percentile_disc, as (value, fraction, descending).
+struct Percentile {
+    /// One of the values, not a point between two.
+    exact: bool,
+}
+
+#[derive(Default)]
+struct Sample {
+    values: Vec<Value>,
+    fraction: Option<f64>,
+    desc: bool,
+}
+
+impl Aggregate<Sample, Option<Value>> for Percentile {
+    fn init(&self, _: &mut Context<'_>) -> Result<Sample> {
+        Ok(Sample::default())
+    }
+
+    fn step(&self, ctx: &mut Context<'_>, s: &mut Sample) -> Result<()> {
+        s.fraction = ctx.get(1)?;
+        s.desc = ctx.get::<i64>(2)? != 0;
+        if ctx.get_raw(0) != ValueRef::Null {
+            s.values.push(owned(ctx.get_raw(0)));
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, _: &mut Context<'_>, s: Option<Sample>) -> Result<Option<Value>> {
+        let Some(Sample {
+            mut values,
+            fraction: Some(p),
+            desc,
+        }) = s.filter(|s| !s.values.is_empty())
+        else {
+            return Ok(None);
+        };
+        if !(0.0..=1.0).contains(&p) {
+            return Err(raise("22003", format!("percentile value {p} is not between 0 and 1")));
+        }
+        values.sort_by(|a, b| order(a.into(), b.into()));
+        if desc {
+            values.reverse();
+        }
+        if self.exact {
+            let i = ((p * values.len() as f64).ceil() as usize).max(1) - 1;
+            return Ok(values.get(i).cloned());
+        }
+        let at = p * (values.len() - 1) as f64;
+        let number = |i: usize| match values.get(i) {
+            Some(Value::Integer(n)) => *n as f64,
+            Some(Value::Real(f)) => *f,
+            _ => 0.0,
+        };
+        let (low, high) = (number(at.floor() as usize), number(at.ceil() as usize));
+        Ok(Some(Value::Real(low + (high - low) * at.fract())))
+    }
 }
 
 #[cfg(test)]

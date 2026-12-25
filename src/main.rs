@@ -43,6 +43,7 @@ S3: BUCKETDB_S3_ENDPOINT (AWS when unset), BUCKETDB_S3_REGION,
 Ports: POSTGRES_PORT (5432), REDIS_PORT (6379; SELECT n is the nth database)
 Auth: BUCKETDB_PASSWORD (any user; trust when unset), for both
 Limits: BUCKETDB_MAX_CONNECTIONS (64), BUCKETDB_MAX_TXN_MB (256)
+Transactions: BUCKETDB_ISOLATION (serializable, or read committed)
 Lambda: run with no arguments as /opt/extensions/bucketdb; serves BUCKETDB_DATABASES
         (s3://bucket/a,s3://bucket/b) on 127.0.0.1:5432 and :6379; cache, transaction limit, disk cache in /tmp
         and connection limit follow the function's memory unless set
@@ -297,6 +298,11 @@ fn serve(args: &[String]) -> Result<()> {
         password,
         max_connections,
         read_only: at.is_some(),
+        read_committed: match std::env::var("BUCKETDB_ISOLATION").unwrap_or_default().as_str() {
+            "" | "serializable" => false,
+            "read committed" => true,
+            other => return Err(format!("BUCKETDB_ISOLATION: {other:?} is not serializable or read committed").into()),
+        },
     });
     let redis_on = redis_addr.map_or(String::new(), |a| format!(", redis on {a}"));
     log::info!(

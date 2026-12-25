@@ -167,6 +167,13 @@ fn float_text(f: f64) -> String {
     }
 }
 
+fn falsy(t: &str) -> bool {
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "f" | "false" | "n" | "no" | "off" | "0"
+    )
+}
+
 fn truthy(t: &[u8]) -> bool {
     matches!(
         t.to_ascii_lowercase().as_slice(),
@@ -181,7 +188,7 @@ fn pg_epoch() -> chrono::NaiveDateTime {
         .unwrap_or_default()
 }
 
-fn parse_ts(s: &str) -> Option<chrono::NaiveDateTime> {
+pub fn parse_ts(s: &str) -> Option<chrono::NaiveDateTime> {
     let s = s.trim();
     let s = s.strip_suffix('Z').unwrap_or(s);
     // A trailing +00 / +00:00 (UTC) is what bucketdb or a client may have written.
@@ -294,7 +301,58 @@ pub fn to_binary(v: ValueRef<'_>, oid: u32) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// A parameter the client sent, as the value SQLite stores.
-pub fn param(raw: Option<&[u8]>, oid: u32, binary: bool) -> Result<Value, String> {
+///
+/// # Errors
+///
+/// SQLSTATE and message, when it is no value of the type.
+pub fn param(raw: Option<&[u8]>, oid: u32, binary: bool) -> Result<Value, (&'static str, String)> {
+    if binary {
+        return binary_param(raw, oid).map_err(|m| ("22P03", m));
+    }
+    let Some(b) = raw else { return Ok(Value::Null) };
+    let s = String::from_utf8_lossy(b).into_owned();
+    let t = s.trim();
+    let bad = |name: &str| ("22P02", format!("invalid input syntax for type {name}: \"{s}\""));
+    let time = |name: &str| ("22007", bad(name).1);
+    Ok(match oid {
+        BOOL if falsy(t) => Value::Integer(0),
+        BOOL if truthy(t.as_bytes()) => Value::Integer(1),
+        BOOL => return Err(bad("boolean")),
+        INT2 | INT4 | INT8 => Value::Integer(t.parse().map_err(|_| bad("bigint"))?),
+        FLOAT4 | FLOAT8 => Value::Real(t.parse().map_err(|_| bad("double precision"))?),
+        NUMERIC => t
+            .parse::<i64>()
+            .map(Value::Integer)
+            .or_else(|_| t.parse::<f64>().map(Value::Real))
+            .map_err(|_| bad("numeric"))?,
+        BYTEA => s
+            .strip_prefix("\\x")
+            .and_then(|h| hex::decode(h).ok())
+            .map_or(Value::Text(s), Value::Blob),
+        TIMESTAMPTZ => Value::Text(ts_text(
+            parse_tstz(t)
+                .or_else(|| parse_ts(t))
+                .ok_or_else(|| time("timestamp with time zone"))?,
+        )),
+        TIMESTAMP => Value::Text(ts_text(parse_ts(t).ok_or_else(|| time("timestamp"))?)),
+        DATE => Value::Text(parse_ts(t).ok_or_else(|| time("date"))?.format("%Y-%m-%d").to_string()),
+        UUID => Value::Text(uuid(t).ok_or_else(|| bad("uuid"))?),
+        JSON | JSONB if serde_json::from_str::<serde_json::Value>(t).is_err() => return Err(bad("json")),
+        _ => Value::Text(s),
+    })
+}
+
+/// A UUID as it is kept: lower case, with its hyphens. Postgres takes it without them,
+/// or in braces.
+pub fn uuid(s: &str) -> Option<String> {
+    let s = s.trim();
+    let s = s.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(s);
+    let h: String = s.chars().filter(|c| *c != '-').collect::<String>().to_ascii_lowercase();
+    (h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
+}
+
+fn binary_param(raw: Option<&[u8]>, oid: u32) -> Result<Value, String> {
     let Some(b) = raw else { return Ok(Value::Null) };
     let s = || String::from_utf8_lossy(b).into_owned();
     let need = |n: usize, what: &str| {
@@ -304,102 +362,69 @@ pub fn param(raw: Option<&[u8]>, oid: u32, binary: bool) -> Result<Value, String
             Err(format!("binary {what} of {} bytes", b.len()))
         }
     };
-    if binary {
-        return Ok(match oid {
-            BOOL => {
-                need(1, "boolean")?;
-                Value::Integer(i64::from(b[0] != 0))
-            }
-            INT2 => {
-                need(2, "int2")?;
-                Value::Integer(i64::from(i16::from_be_bytes([b[0], b[1]])))
-            }
-            INT4 => {
-                need(4, "int4")?;
-                Value::Integer(i64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])))
-            }
-            INT8 => {
-                need(8, "int8")?;
-                Value::Integer(i64::from_be_bytes(b.try_into().unwrap_or_default()))
-            }
-            FLOAT4 => {
-                need(4, "float4")?;
-                Value::Real(f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])))
-            }
-            FLOAT8 => {
-                need(8, "float8")?;
-                Value::Real(f64::from_be_bytes(b.try_into().unwrap_or_default()))
-            }
-            BYTEA => Value::Blob(b.to_vec()),
-            DATE => {
-                need(4, "date")?;
-                let days = i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-                let d = pg_epoch().date() + chrono::Duration::days(i64::from(days));
-                Value::Text(d.format("%Y-%m-%d").to_string())
-            }
-            TIMESTAMP | TIMESTAMPTZ => {
-                need(8, "timestamp")?;
-                let us = i64::from_be_bytes(b.try_into().unwrap_or_default());
-                Value::Text(ts_text(pg_epoch() + chrono::Duration::microseconds(us)))
-            }
-            UUID => {
-                need(16, "uuid")?;
-                let h = hex::encode(b);
-                Value::Text(format!(
-                    "{}-{}-{}-{}-{}",
-                    &h[..8],
-                    &h[8..12],
-                    &h[12..16],
-                    &h[16..20],
-                    &h[20..]
-                ))
-            }
-            JSONB => Value::Text(String::from_utf8_lossy(b.get(1..).unwrap_or_default()).into_owned()),
-            NUMERIC => {
-                let t = numeric_text(b).ok_or("malformed binary numeric")?;
-                t.parse::<i64>()
-                    .map(Value::Integer)
-                    .or_else(|_| t.parse::<f64>().map(Value::Real))
-                    .unwrap_or(Value::Text(t))
-            }
-            _ => Value::Text(s()),
-        });
-    }
     Ok(match oid {
-        BOOL => Value::Integer(i64::from(truthy(b))),
-        INT2 | INT4 | INT8 => s().trim().parse().map_or_else(|_| Value::Text(s()), Value::Integer),
-        FLOAT4 | FLOAT8 => s().trim().parse().map_or_else(|_| Value::Text(s()), Value::Real),
+        BOOL => {
+            need(1, "boolean")?;
+            Value::Integer(i64::from(b[0] != 0))
+        }
+        INT2 => {
+            need(2, "int2")?;
+            Value::Integer(i64::from(i16::from_be_bytes([b[0], b[1]])))
+        }
+        INT4 => {
+            need(4, "int4")?;
+            Value::Integer(i64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+        }
+        INT8 => {
+            need(8, "int8")?;
+            Value::Integer(i64::from_be_bytes(b.try_into().unwrap_or_default()))
+        }
+        FLOAT4 => {
+            need(4, "float4")?;
+            Value::Real(f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+        }
+        FLOAT8 => {
+            need(8, "float8")?;
+            Value::Real(f64::from_be_bytes(b.try_into().unwrap_or_default()))
+        }
+        BYTEA => Value::Blob(b.to_vec()),
+        DATE => {
+            need(4, "date")?;
+            let days = i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            let d = pg_epoch().date() + chrono::Duration::days(i64::from(days));
+            Value::Text(d.format("%Y-%m-%d").to_string())
+        }
+        TIMESTAMP | TIMESTAMPTZ => {
+            need(8, "timestamp")?;
+            let us = i64::from_be_bytes(b.try_into().unwrap_or_default());
+            Value::Text(ts_text(pg_epoch() + chrono::Duration::microseconds(us)))
+        }
+        UUID => {
+            need(16, "uuid")?;
+            let h = hex::encode(b);
+            Value::Text(format!(
+                "{}-{}-{}-{}-{}",
+                &h[..8],
+                &h[8..12],
+                &h[12..16],
+                &h[16..20],
+                &h[20..]
+            ))
+        }
+        JSONB => Value::Text(String::from_utf8_lossy(b.get(1..).unwrap_or_default()).into_owned()),
         NUMERIC => {
-            let t = s();
-            let t = t.trim();
+            let t = numeric_text(b).ok_or("malformed binary numeric")?;
             t.parse::<i64>()
                 .map(Value::Integer)
                 .or_else(|_| t.parse::<f64>().map(Value::Real))
-                .unwrap_or(Value::Text(t.to_string()))
+                .unwrap_or(Value::Text(t))
         }
-        BYTEA => {
-            let t = s();
-            t.strip_prefix("\\x")
-                .and_then(|h| hex::decode(h).ok())
-                .map_or(Value::Text(t), Value::Blob)
-        }
-        TIMESTAMPTZ => {
-            let t = s();
-            parse_tstz(&t)
-                .or_else(|| parse_ts(&t))
-                .map_or(Value::Text(t), |ts| Value::Text(ts_text(ts)))
-        }
-        TIMESTAMP => {
-            let t = s();
-            parse_ts(&t).map_or(Value::Text(t), |ts| Value::Text(ts_text(ts)))
-        }
-        UUID => Value::Text(s().to_ascii_lowercase()),
         _ => Value::Text(s()),
     })
 }
 
 /// A timestamp with an offset, in UTC: `2026-11-13 10:00:00-03`, `...+05:30`, RFC 3339.
-fn parse_tstz(s: &str) -> Option<chrono::NaiveDateTime> {
+pub fn parse_tstz(s: &str) -> Option<chrono::NaiveDateTime> {
     let s = s.trim();
     if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(t.naive_utc());

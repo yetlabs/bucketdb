@@ -6,9 +6,10 @@
 //! One SQLite connection per client connection, on the database's placeholder file,
 //! which the VFS serves from the bucket.
 
-use crate::sql::{self, Plan, ResultType, Tag};
+use crate::catalog::{Cache, Catalog};
+use crate::sql::{self, ParamType, Plan, ResultType, Tag};
 use crate::{funcs, types};
-use rusqlite::{Connection, types::Value};
+use rusqlite::{Connection, ffi, types::Value};
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -20,6 +21,10 @@ use std::time::{Duration, Instant};
 /// How long a statement waits for the write lock another connection holds.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How many times a statement of its own transaction runs again after its commit lost
+/// to another sidecar's.
+const RETRIES: usize = 8;
+
 #[derive(Debug)]
 pub struct Config {
     /// Database name -> placeholder path.
@@ -30,6 +35,9 @@ pub struct Config {
     /// Every statement only reads (a version of the past): one that writes is
     /// refused with 25006, before it reaches the bucket.
     pub read_only: bool,
+    /// Transactions are READ COMMITTED unless they ask for more, as Postgres' are;
+    /// otherwise SERIALIZABLE unless they ask for less.
+    pub read_committed: bool,
 }
 
 static NEXT_PID: AtomicU32 = AtomicU32::new(1);
@@ -80,8 +88,26 @@ impl PgError {
     }
 }
 
+fn code_of(e: &rusqlite::Error) -> i32 {
+    match e {
+        rusqlite::Error::SqliteFailure(f, _) => f.extended_code,
+        _ => 0,
+    }
+}
+
+/// The SQLSTATEs the functions raise (funcs::raise).
+const RAISED: &[&str] = &[
+    "22003", "22004", "22007", "22008", "22023", "2200H", "22P02", "42883", "42P01", "55000",
+];
+
 fn sqlite_error(e: &rusqlite::Error) -> PgError {
     let msg = e.to_string();
+    if let Some((_, raised)) = msg.split_once(funcs::SQLSTATE)
+        && let Some((code, rest)) = raised.split_once(": ")
+        && let Some(code) = RAISED.iter().find(|c| **c == code)
+    {
+        return PgError::new(code, rest);
+    }
     if let rusqlite::Error::SqliteFailure(f, _) = e {
         let code = match f.extended_code {
             517 => "40001", // SQLITE_BUSY_SNAPSHOT: another writer committed first
@@ -138,19 +164,6 @@ fn busy(tries: i32) -> bool {
     tries < 6000
 }
 
-/// Whether to run a statement again after e: another connection holds the write lock.
-/// SQLite waits for it on its own (busy) except in a transaction that has read
-/// already, where two rollback-journal writers could wait for each other. Here readers
-/// block nobody, so waiting is safe; nothing of the statement ran yet.
-fn wait_for_lock(explicit: bool, started: Instant, e: &rusqlite::Error) -> bool {
-    let busy = matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.extended_code == 5);
-    if !busy || !explicit || started.elapsed() >= LOCK_TIMEOUT {
-        return false;
-    }
-    std::thread::sleep(Duration::from_millis(5));
-    true
-}
-
 #[derive(Debug)]
 struct Prepared {
     plan: Plan,
@@ -167,6 +180,8 @@ struct Portal {
     pending: Option<(std::collections::VecDeque<Vec<u8>>, String)>,
 }
 
+// Each is a state of its own: they do not make one between them.
+#[allow(clippy::struct_excessive_bools)]
 struct Session {
     conn: Connection,
     stmts: HashMap<String, Arc<Prepared>>,
@@ -176,8 +191,15 @@ struct Session {
     explicit: bool,
     /// An error happened in the explicit transaction: only its end is taken.
     failed: bool,
-    decls: HashMap<String, Vec<(String, Option<String>)>>,
-    decls_version: i64,
+    /// The transaction under way sees what others commit, statement by statement.
+    read_committed: bool,
+    /// A statement of the transaction ran: its snapshot is what the client saw.
+    seen: bool,
+    /// The savepoints open, in order.
+    savepoints: Vec<String>,
+    /// The database takes no write (a version of the past).
+    read_only: bool,
+    cache: Cache,
     /// When set, rows go here instead of to the client (a portal with a row limit),
     /// and the command tag to collected_tag.
     collect: Option<std::collections::VecDeque<Vec<u8>>>,
@@ -410,15 +432,28 @@ impl Session {
         }
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
         send(&mut out, b'K', &Msg::default().i32(pid as i32).i32(0x5a45_524f).0)?;
+        let level = if cfg.read_committed {
+            "read committed"
+        } else {
+            "serializable"
+        };
+        let mut settings = HashMap::from([(sql::ISOLATION.to_string(), level.to_string())]);
+        // A setting may come with the connection, as drivers' URLs have them.
+        for (k, v) in params {
+            settings.insert(k.to_ascii_lowercase(), v);
+        }
         let mut s = Session {
             conn,
             stmts: HashMap::new(),
             portals: HashMap::new(),
-            settings: HashMap::new(),
+            settings,
             explicit: false,
             failed: false,
-            decls: HashMap::new(),
-            decls_version: -1,
+            read_committed: false,
+            seen: false,
+            savepoints: Vec::new(),
+            read_only: cfg.read_only,
+            cache: Cache::default(),
             collect: None,
             collected_tag: String::new(),
             out,
@@ -492,18 +527,24 @@ impl Session {
     }
 
     fn simple(&mut self, q: &str) -> io::Result<()> {
-        let plans = match sql::parse(q) {
-            Ok(p) => p,
-            Err(e) => match raw_plan(q) {
-                Some(p) => {
-                    log::debug!("bucketdb: running as SQLite SQL ({e}): {q}");
-                    vec![p]
-                }
-                None => return self.error(&PgError::new("42601", e)),
-            },
+        if blank(q) {
+            return send(&mut self.out, b'I', &[]);
+        }
+        let stmts = match sql::parse(q) {
+            Ok(stmts) => stmts.into_iter().map(Some).collect(),
+            Err(e) if raw_plan(q).is_some() => {
+                log::debug!("bucketdb: running as SQLite SQL ({e}): {q}");
+                vec![None]
+            }
+            Err(e) => return self.error(&PgError::new("42601", e)),
         };
-        for plan in plans {
-            let prepared = match self.prepare(plan, &[]) {
+        // Each is planned once the ones before it ran: they may have made its tables.
+        for stmt in stmts {
+            let plan = match stmt {
+                Some(stmt) => self.plan(stmt),
+                None => raw_plan(q).ok_or_else(|| PgError::new("42601", "syntax error")),
+            };
+            let prepared = match plan.and_then(|p| self.prepare(p, &[])) {
                 Ok(p) => p,
                 Err(e) => return self.error(&e),
             };
@@ -525,17 +566,18 @@ impl Session {
                 for _ in 0..n {
                     oids.push(body.i32().map_err(io)? as u32);
                 }
-                let mut plans = match sql::parse(&q) {
-                    Ok(p) => p,
-                    Err(e) => vec![raw_plan(&q).ok_or_else(|| PgError::new("42601", e))?],
+                let plan = match sql::parse(&q) {
+                    _ if blank(&q) => Plan::Empty,
+                    Ok(mut stmts) if stmts.len() == 1 => self.plan(stmts.remove(0))?,
+                    Ok(_) => {
+                        return Err(PgError::new(
+                            "42601",
+                            "cannot insert multiple commands into a prepared statement",
+                        ));
+                    }
+                    Err(e) => raw_plan(&q).ok_or_else(|| PgError::new("42601", e))?,
                 };
-                if plans.len() > 1 {
-                    return Err(PgError::new(
-                        "42601",
-                        "cannot insert multiple commands into a prepared statement",
-                    ));
-                }
-                let prepared = self.prepare(plans.remove(0), &oids)?;
+                let prepared = self.prepare(plan, &oids)?;
                 self.stmts.insert(name, prepared);
                 send(&mut self.out, b'1', &[]).map_err(io)
             }
@@ -561,8 +603,8 @@ impl Session {
                         Some(body.take(len as usize).map_err(io)?)
                     };
                     let oid = prepared.param_oids.get(i).copied().unwrap_or(types::TEXT);
-                    let v = types::param(raw, oid, format_of(&pf, i) == 1)
-                        .map_err(|m| PgError::new("22P03", format!("parameter ${}: {m}", i + 1)))?;
+                    let v =
+                        types::param(raw, oid, format_of(&pf, i) == 1).map_err(|(code, m)| PgError::new(code, m))?;
                     params.push(v);
                 }
                 let nr = body.i16().map_err(io)?;
@@ -674,13 +716,23 @@ impl Session {
         }
     }
 
+    fn plan(&mut self, stmt: sqlparser::ast::Statement) -> Result<Plan, PgError> {
+        let mut catalog = Catalog::new(&self.conn, &mut self.cache);
+        let plan = sql::plan(stmt, &mut catalog);
+        // A read that failed is the statement's error, whatever was made of it.
+        if let Some(e) = catalog.error {
+            return Err(sqlite_error(&e));
+        }
+        plan.map_err(|(code, m)| PgError::new(code, m))
+    }
+
     /// Checks a plan against the database: its columns, its parameter types.
     fn prepare(&mut self, plan: Plan, given: &[u32]) -> Result<Arc<Prepared>, PgError> {
         let (cols, param_oids) = match &plan {
             Plan::Sql {
                 sql,
                 params,
-                param_columns,
+                param_types,
                 result_types,
                 ..
             } => {
@@ -708,12 +760,12 @@ impl Session {
                     cols.push((name, oid));
                 }
                 let mut oids = Vec::with_capacity(*params);
-                for (i, column) in param_columns.iter().enumerate().take(*params) {
+                for (i, known) in param_types.iter().enumerate().take(*params) {
                     let oid = match given.get(i) {
                         Some(&o) if o != 0 => o,
-                        _ => match column {
-                            Some(col) if col == sql::INTEGER_PARAM => types::INT8,
-                            Some(col) => self.decl_oid(sql, col)?,
+                        _ => match known {
+                            Some(ParamType::Is(oid)) => *oid,
+                            Some(ParamType::Column(col)) => self.decl_oid(sql, col)?,
                             None => types::TEXT,
                         },
                     };
@@ -742,6 +794,14 @@ impl Session {
                 types::FLOAT8 => types::FLOAT8,
                 _ => types::TEXT,
             },
+            ResultType::Math(a, b) => {
+                let (a, b) = (self.result_oid(sql, a)?, self.result_oid(sql, b)?);
+                // The wider of the two.
+                [types::FLOAT8, types::NUMERIC, types::INT8, types::INT4]
+                    .into_iter()
+                    .find(|t| (a == *t || b == *t) && number(a) && number(b))
+                    .unwrap_or(types::TEXT)
+            }
         })
     }
 
@@ -749,34 +809,12 @@ impl Session {
     /// statement's: one that read the bucket in vain may have ended the transaction,
     /// and a type guessed instead would stay with the prepared statement.
     fn decl_oid(&mut self, sql: &str, col: &str) -> Result<u32, PgError> {
-        let version: i64 = self
-            .conn
-            .query_row("PRAGMA schema_version", [], |r| r.get(0))
-            .map_err(|e| sqlite_error(&e))?;
-        if version != self.decls_version {
-            self.decls.clear();
-            self.decls_version = version;
+        let mut catalog = Catalog::new(&self.conn, &mut self.cache);
+        let column = catalog.column(&sql::tables(sql), col);
+        if let Some(e) = catalog.error {
+            return Err(sqlite_error(&e));
         }
-        for table in sql::tables(sql) {
-            if !self.decls.contains_key(&table) {
-                let cols = self
-                    .conn
-                    .prepare(&format!(
-                        "SELECT name, type FROM pragma_table_info('{}')",
-                        table.replace('\'', "''")
-                    ))
-                    .and_then(|mut s| {
-                        s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .map_err(|e| sqlite_error(&e))?;
-                self.decls.insert(table.clone(), cols);
-            }
-            if let Some((_, decl)) = self.decls[&table].iter().find(|(n, _)| n.eq_ignore_ascii_case(col)) {
-                return Ok(types::oid_of_decl(decl.as_deref()));
-            }
-        }
-        Ok(types::TEXT)
+        Ok(column.map_or(types::TEXT, |c| types::oid_of_decl(c.decl.as_deref())))
     }
 
     fn command(&mut self, tag: &str) -> Result<(), PgError> {
@@ -799,7 +837,11 @@ impl Session {
         }
         // An error may have ended SQLite's transaction under the client's: what comes
         // next must not commit on its own.
-        if self.explicit && !self.failed && self.conn.is_autocommit() && matches!(p.plan, Plan::Sql { .. }) {
+        if self.explicit
+            && !self.failed
+            && self.conn.is_autocommit()
+            && matches!(p.plan, Plan::Sql { .. } | Plan::Batch { .. })
+        {
             return Err(PgError::new(
                 "40000",
                 "the transaction was rolled back by an earlier error",
@@ -821,10 +863,16 @@ impl Session {
         let io = |e: io::Error| PgError::new("08P01", e.to_string());
         match &p.plan {
             Plan::Empty => send(&mut self.out, b'I', &[]).map_err(io),
-            Plan::Begin => {
+            Plan::Begin { read_committed } => {
                 if !self.explicit {
                     self.conn.execute_batch("BEGIN").map_err(|e| sqlite_error(&e))?;
                     self.explicit = true;
+                    self.seen = false;
+                    self.savepoints.clear();
+                    self.read_committed = read_committed.unwrap_or_else(|| {
+                        let level = self.settings.get(sql::ISOLATION).map(String::as_str);
+                        level.is_some_and(|l| l.to_ascii_lowercase().starts_with("read "))
+                    });
                 }
                 self.command("BEGIN")
             }
@@ -845,6 +893,12 @@ impl Session {
                 }
                 self.command("COMMIT")
             }
+            Plan::Isolation { read_committed } => {
+                if self.explicit {
+                    self.read_committed = *read_committed;
+                }
+                self.command("SET")
+            }
             Plan::Rollback => {
                 if self.explicit && !self.conn.is_autocommit() {
                     let _ = self.conn.execute_batch("ROLLBACK");
@@ -859,6 +913,13 @@ impl Session {
             }
             Plan::Show { name } => {
                 let key = name.to_ascii_lowercase();
+                let level = if self.explicit && self.read_committed {
+                    "read committed"
+                } else if self.explicit {
+                    "serializable"
+                } else {
+                    self.settings.get(sql::ISOLATION).map_or("serializable", String::as_str)
+                };
                 let value = self.settings.get(&key).cloned().unwrap_or_else(|| {
                     match key.as_str() {
                         "server_version" => "16.0",
@@ -866,7 +927,7 @@ impl Session {
                         "timezone" => "UTC",
                         "datestyle" => "ISO, MDY",
                         "standard_conforming_strings" | "integer_datetimes" => "on",
-                        "transaction_isolation" | "default_transaction_isolation" => "serializable",
+                        "transaction_isolation" | "transaction isolation level" => level,
                         "search_path" => "\"$user\", public",
                         _ => "",
                     }
@@ -882,78 +943,228 @@ impl Session {
                 self.command("SHOW")
             }
             Plan::Noop { tag } => self.command(tag),
-            Plan::Sql { sql, tag, .. } => {
-                let mut stmt = self.conn.prepare_cached(sql).map_err(|e| sqlite_error(&e))?;
-                for (i, v) in params.iter().enumerate() {
-                    let name = format!("${}", i + 1);
-                    if let Some(idx) = stmt.parameter_index(&name).map_err(|e| sqlite_error(&e))? {
-                        stmt.raw_bind_parameter(idx, v).map_err(|e| sqlite_error(&e))?;
-                    }
+            Plan::Batch { .. } | Plan::Sql { .. } => {
+                if describe && !p.cols.is_empty() {
+                    send(&mut self.out, b'T', &row_description(&p.cols, formats)).map_err(io)?;
                 }
-                let ncols = stmt.column_count();
                 let started = Instant::now();
-                if ncols == 0 {
-                    while let Err(e) = stmt.raw_execute() {
-                        if !wait_for_lock(self.explicit, started, &e) {
-                            return Err(sqlite_error(&e));
-                        }
-                    }
-                    drop(stmt);
-                    let n = self.conn.changes();
-                    return self.command(&tag_text(*tag, n));
-                }
-                let cols = p.cols.clone();
-                if describe {
-                    send(&mut self.out, b'T', &row_description(&cols, formats)).map_err(io)?;
-                }
-                let mut rows = stmt.raw_query();
-                let mut n = 0u64;
-                let mut buf = Vec::with_capacity(256);
-                loop {
-                    let row = match rows.next() {
-                        Ok(Some(row)) => row,
-                        Ok(None) => break,
-                        Err(e) if n == 0 && wait_for_lock(self.explicit, started, &e) => {
-                            drop(rows);
-                            rows = stmt.raw_query();
-                            continue;
-                        }
-                        Err(e) => return Err(sqlite_error(&e)),
-                    };
-                    buf.clear();
-                    buf.extend_from_slice(&(ncols as i16).to_be_bytes());
-                    for i in 0..ncols {
-                        let v = row.get_ref(i).map_err(|e| sqlite_error(&e))?;
-                        let oid = cols.get(i).map_or(types::TEXT, |c| c.1);
-                        let cell = if format_of(formats, i) == 1 {
-                            types::to_binary(v, oid).map_err(|m| PgError::new("22P02", m))?
-                        } else {
-                            types::to_text(v, oid)
-                        };
-                        match cell {
-                            None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
-                            Some(c) => {
-                                buf.extend_from_slice(&(c.len() as i32).to_be_bytes());
-                                buf.extend_from_slice(&c);
+                let mut lost = 0;
+                // Statements of a transaction take a new snapshot where they may.
+                let lock = !self.read_only && matches!(p.plan, Plan::Batch { .. } | Plan::Sql { lock: true, .. });
+                self.renew(lock)?;
+                let tag = loop {
+                    match self.run_plan(p, params, formats)? {
+                        Ran::Done(tag) => break tag,
+                        Ran::Refused(e) => {
+                            if !self.again(&e, started, &mut lost)? {
+                                return Err(sqlite_error(&e));
                             }
                         }
                     }
-                    match self.collect.as_mut() {
-                        Some(c) => c.push_back(buf.clone()),
-                        None => send(&mut self.out, b'D', &buf).map_err(io)?,
-                    }
-                    n += 1;
+                };
+                if self.explicit {
+                    self.seen = true;
+                    self.track_savepoints(&p.plan);
                 }
-                drop(rows);
-                drop(stmt);
                 if self.collect.is_some() {
-                    self.collected_tag = tag_text(*tag, n);
+                    self.collected_tag = tag;
                     return Ok(());
                 }
-                self.command(&tag_text(*tag, n))
+                self.command(&tag)
             }
         }
     }
+
+    /// Whether the transaction has written (or holds the write lock).
+    fn writing(&self) -> bool {
+        // SAFETY: the connection is open, and no other thread uses it.
+        unsafe { ffi::sqlite3_txn_state(self.conn.handle(), std::ptr::null()) == ffi::SQLITE_TXN_WRITE }
+    }
+
+    /// Moves the transaction to a snapshot of now, when it wrote nothing and the client
+    /// is not to see one snapshot throughout: under READ COMMITTED, or before its first
+    /// statement (planning that one may have taken a snapshot already). With lock, it
+    /// takes the write lock too, so what it reads stays so until it ends.
+    fn renew(&self, lock: bool) -> Result<(), PgError> {
+        if !self.explicit || self.conn.is_autocommit() || self.writing() || (self.seen && !self.read_committed) {
+            return Ok(());
+        }
+        let run = |sql: &str| self.conn.execute_batch(sql).map_err(|e| sqlite_error(&e));
+        run("COMMIT")?;
+        if lock && let Err(e) = run("BEGIN IMMEDIATE") {
+            // The client's transaction goes on, failed, until it ends it.
+            run("BEGIN")?;
+            return Err(e);
+        }
+        if !lock {
+            run("BEGIN")?;
+        }
+        // Nothing was written, so the savepoints mark nothing yet: made again.
+        for name in &self.savepoints {
+            run(&format!("SAVEPOINT \"{}\"", name.replace('"', "\"\"")))?;
+        }
+        Ok(())
+    }
+
+    /// Whether to run a statement again after e; nothing of it was kept or answered.
+    ///
+    /// Another connection holds the write lock: SQLite waits for it on its own (busy)
+    /// except in a transaction that has read already, where two rollback-journal writers
+    /// could wait for each other. Here readers block nobody, so waiting is safe. Or
+    /// another writer committed first: a statement that is its own transaction, or one
+    /// that may take a new snapshot, is run over what that one left.
+    fn again(&self, e: &rusqlite::Error, started: Instant, lost: &mut usize) -> Result<bool, PgError> {
+        match code_of(e) {
+            5 if self.explicit && started.elapsed() < LOCK_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(5));
+                self.renew(false)?;
+                Ok(true)
+            }
+            517 if *lost < RETRIES && !self.read_only => {
+                *lost += 1;
+                if !self.explicit {
+                    if !self.conn.is_autocommit() {
+                        self.conn.execute_batch("ROLLBACK").map_err(|e| sqlite_error(&e))?;
+                    }
+                    return Ok(true);
+                }
+                if self.conn.is_autocommit() || self.writing() || (self.seen && !self.read_committed) {
+                    return Ok(false);
+                }
+                self.renew(false)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn track_savepoints(&mut self, plan: &Plan) {
+        let Plan::Sql {
+            sql,
+            tag: Tag::Other(kind),
+            ..
+        } = plan
+        else {
+            return;
+        };
+        let name = sql.rsplit(' ').next().unwrap_or_default().trim_matches('"').to_string();
+        let at = self.savepoints.iter().rposition(|s| s.eq_ignore_ascii_case(&name));
+        match (*kind, at) {
+            ("SAVEPOINT", _) => self.savepoints.push(name),
+            ("RELEASE", Some(i)) => self.savepoints.truncate(i),
+            ("ROLLBACK", Some(i)) => self.savepoints.truncate(i + 1),
+            _ => {}
+        }
+    }
+
+    /// Runs a plan's SQL, sending the rows. Refused when it may run again: no row of it
+    /// has gone out.
+    fn run_plan(&mut self, p: &Prepared, params: &[Value], formats: &[i16]) -> Result<Ran, PgError> {
+        let io = |e: io::Error| PgError::new("08P01", e.to_string());
+        let (sql, tag) = match &p.plan {
+            Plan::Sql { sql, tag, .. } => (sql, *tag),
+            Plan::Batch { sqls, tag } => {
+                let result = self.batch(sqls);
+                return Ok(match result {
+                    Ok(()) => Ran::Done((*tag).to_string()),
+                    Err(e) => Ran::Refused(e),
+                });
+            }
+            _ => return Ok(Ran::Done(String::new())),
+        };
+        let mut stmt = self.conn.prepare_cached(sql).map_err(|e| sqlite_error(&e))?;
+        for (i, v) in params.iter().enumerate() {
+            let name = format!("${}", i + 1);
+            if let Some(idx) = stmt.parameter_index(&name).map_err(|e| sqlite_error(&e))? {
+                stmt.raw_bind_parameter(idx, v).map_err(|e| sqlite_error(&e))?;
+            }
+        }
+        let ncols = stmt.column_count();
+        if ncols == 0 {
+            if let Err(e) = stmt.raw_execute() {
+                return Ok(Ran::Refused(e));
+            }
+            drop(stmt);
+            return Ok(Ran::Done(tag_text(tag, self.conn.changes())));
+        }
+        // The rows of a write wait for its commit, which is over with the last of them.
+        let mut held = (tag != Tag::Select).then(Vec::new);
+        let mut rows = stmt.raw_query();
+        let mut n = 0u64;
+        let mut buf = Vec::with_capacity(256);
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) if n == 0 || held.is_some() => return Ok(Ran::Refused(e)),
+                Err(e) => return Err(sqlite_error(&e)),
+            };
+            buf.clear();
+            buf.extend_from_slice(&(ncols as i16).to_be_bytes());
+            for i in 0..ncols {
+                let v = row.get_ref(i).map_err(|e| sqlite_error(&e))?;
+                let oid = p.cols.get(i).map_or(types::TEXT, |c| c.1);
+                let cell = if format_of(formats, i) == 1 {
+                    types::to_binary(v, oid).map_err(|m| PgError::new("22P02", m))?
+                } else {
+                    types::to_text(v, oid)
+                };
+                match cell {
+                    None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
+                    Some(c) => {
+                        buf.extend_from_slice(&(c.len() as i32).to_be_bytes());
+                        buf.extend_from_slice(&c);
+                    }
+                }
+            }
+            match (&mut held, &mut self.collect) {
+                (Some(h), _) => h.push(buf.clone()),
+                (None, Some(c)) => c.push_back(buf.clone()),
+                (None, None) => send(&mut self.out, b'D', &buf).map_err(io)?,
+            }
+            n += 1;
+        }
+        drop(rows);
+        drop(stmt);
+        for row in held.into_iter().flatten() {
+            match &mut self.collect {
+                Some(c) => c.push_back(row),
+                None => send(&mut self.out, b'D', &row).map_err(io)?,
+            }
+        }
+        Ok(Ran::Done(tag_text(tag, n)))
+    }
+
+    /// Statements that go together: in the client's transaction, or in one of their own.
+    fn batch(&self, sqls: &[String]) -> rusqlite::Result<()> {
+        if !self.explicit {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        for sql in sqls {
+            self.conn.execute_batch(sql)?;
+        }
+        if !self.explicit {
+            self.conn.execute_batch("COMMIT")?;
+        }
+        Ok(())
+    }
+}
+
+/// How a run of a statement ended.
+enum Ran {
+    /// With this command tag.
+    Done(String),
+    /// With an error, and nothing of it answered.
+    Refused(rusqlite::Error),
+}
+
+fn number(oid: u32) -> bool {
+    matches!(oid, types::FLOAT8 | types::NUMERIC | types::INT8 | types::INT4)
+}
+
+/// Whether a query string says nothing.
+fn blank(q: &str) -> bool {
+    q.chars().all(|c| c.is_whitespace() || c == ';')
 }
 
 fn tag_text(tag: Tag, n: u64) -> String {
@@ -980,8 +1191,9 @@ fn raw_plan(q: &str) -> Option<Plan> {
         sql: q.to_string(),
         tag,
         params: 0,
-        param_columns: vec![],
+        param_types: vec![],
         result_types: vec![],
+        lock: false,
     })
 }
 
@@ -1010,7 +1222,7 @@ mod tests {
             ),
             (
                 "SELECT * FROM t WHERE a ILIKE $1",
-                "SELECT * FROM t WHERE lower(a) LIKE lower($1)",
+                "SELECT * FROM t WHERE pg_lower(a) LIKE pg_lower($1) ESCAPE '\\'",
             ),
             (
                 "SELECT * FROM t WHERE id = 1 FOR UPDATE",
@@ -1018,7 +1230,11 @@ mod tests {
             ),
         ];
         for (input, want) in cases {
-            match super::sql::parse(input).unwrap().remove(0) {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            let mut cache = super::Cache::default();
+            let mut catalog = super::Catalog::new(&conn, &mut cache);
+            let stmt = super::sql::parse(input).unwrap().remove(0);
+            match super::sql::plan(stmt, &mut catalog).unwrap() {
                 super::Plan::Sql { sql, .. } => assert_eq!(sql, want),
                 other => panic!("{other:?}"),
             }
