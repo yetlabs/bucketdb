@@ -5,7 +5,9 @@ use crate::cmd::{self, Error, Store};
 use crate::docs;
 use crate::group::{RETRIES, Writer, lost_race, now_ms};
 use crate::keys;
+use crate::list;
 use crate::multi;
+use crate::pubsub::{Hub, Out, lock};
 use crate::resp::{self, Limits, Reply};
 use rusqlite::Connection;
 use std::collections::{HashMap, VecDeque};
@@ -13,8 +15,8 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The version clients are told: the commands here are Redis 7.2's.
 const REDIS_VERSION: &str = "7.2.0";
@@ -69,11 +71,24 @@ pub(crate) fn load_cursor(cursors: &Mutex<Cursors>, db: usize, cursor: u64) -> O
     c.keys.get(&cursor).filter(|(d, _)| *d == db).map(|(_, k)| k.clone())
 }
 
+/// How often a blocked pop looks again on its own: a push on another sidecar tells
+/// nobody here.
+const POLL: Duration = Duration::from_millis(500);
+
+/// Wakes the pops that wait when a list may have grown.
+#[derive(Debug, Default)]
+struct Pushes {
+    count: Mutex<u64>,
+    more: Condvar,
+}
+
 /// What the connections share.
 #[derive(Debug)]
 struct Shared {
     writers: Vec<Writer>,
     cursors: Mutex<Cursors>,
+    pushes: Pushes,
+    hub: Hub,
     /// Connections open now.
     active: AtomicUsize,
 }
@@ -137,6 +152,8 @@ pub fn serve(listener: TcpListener, cfg: Arc<Config>) -> io::Result<()> {
     let shared = Arc::new(Shared {
         writers,
         cursors: Mutex::new(Cursors::default()),
+        pushes: Pushes::default(),
+        hub: Hub::default(),
         active: AtomicUsize::new(0),
     });
     if let Some(every) = cfg.sweep {
@@ -226,10 +243,25 @@ fn open(path: &std::path::Path, read_only: bool) -> rusqlite::Result<Connection>
     Ok(conn)
 }
 
+fn answer(out: &Out, reply: &Reply, flush: bool) -> io::Result<()> {
+    let mut w = lock(out);
+    reply.write(&mut *w)?;
+    if flush { w.flush() } else { Ok(()) }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.hub.leave(self.id);
+    }
+}
+
 struct Session<'a> {
     cfg: &'a Config,
     writers: &'a [Writer],
     cursors: &'a Mutex<Cursors>,
+    pushes: &'a Pushes,
+    hub: &'a Hub,
+    out: Out,
     /// The size of the command being run, for its commit's share.
     bytes: usize,
     id: i64,
@@ -244,10 +276,9 @@ struct Session<'a> {
 impl Session<'_> {
     fn run(stream: TcpStream, cfg: &Config, shared: &Shared, full: bool) -> io::Result<()> {
         let _ = stream.set_nodelay(true);
-        let mut out = BufWriter::new(stream.try_clone()?);
+        let out = Arc::new(Mutex::new(BufWriter::new(stream.try_clone()?)));
         if full {
-            Reply::err("ERR max number of clients reached").write(&mut out)?;
-            return out.flush();
+            return answer(&out, &Reply::err("ERR max number of clients reached"), true);
         }
         let mut input = BufReader::new(stream);
         let limits = Limits {
@@ -258,6 +289,9 @@ impl Session<'_> {
             cfg,
             writers: &shared.writers,
             cursors: &shared.cursors,
+            pushes: &shared.pushes,
+            hub: &shared.hub,
+            out: out.clone(),
             bytes: 0,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             db: 0,
@@ -269,10 +303,9 @@ impl Session<'_> {
         loop {
             let args = match resp::read_command(&mut input, limits) {
                 Ok(Some(args)) => args,
-                Ok(None) => return out.flush(),
+                Ok(None) => return lock(&out).flush(),
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                    Reply::err(format!("ERR Protocol error: {e}")).write(&mut out)?;
-                    return out.flush();
+                    return answer(&out, &Reply::err(format!("ERR Protocol error: {e}")), true);
                 }
                 Err(e) => return Err(e),
             };
@@ -281,16 +314,92 @@ impl Session<'_> {
             }
             let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
             s.bytes = args.iter().map(Vec::len).sum();
-            let reply = s.dispatch(&name, &args[1..]);
-            reply.write(&mut out)?;
-            if name == "QUIT" {
-                return out.flush();
-            }
             // Pipelined commands are answered together.
-            if input.buffer().is_empty() {
-                out.flush()?;
+            let flush = name == "QUIT" || input.buffer().is_empty();
+            match s.subscription(&name, &args[1..]) {
+                Some(r) => {
+                    r?;
+                    if flush {
+                        lock(&out).flush()?;
+                    }
+                }
+                None if matches!(name.as_str(), "BLPOP" | "BRPOP") => {
+                    // What came before it is not to wait with it.
+                    lock(&out).flush()?;
+                    let reply = s.dispatch(&name, &args[1..]);
+                    answer(&out, &reply, flush)?;
+                }
+                None => {
+                    let reply = s.dispatch(&name, &args[1..]);
+                    answer(&out, &reply, flush)?;
+                }
+            }
+            if name == "QUIT" {
+                return Ok(());
             }
         }
+    }
+
+    /// SUBSCRIBE and its like, which answer once for each channel; None for any other.
+    fn subscription(&mut self, name: &str, args: &[Vec<u8>]) -> Option<io::Result<()>> {
+        let on = matches!(name, "SUBSCRIBE" | "PSUBSCRIBE");
+        if !self.authed || self.tx.queueing() || !(on || matches!(name, "UNSUBSCRIBE" | "PUNSUBSCRIBE")) {
+            return None;
+        }
+        Some(if !on {
+            self.hub.unsubscribe(self.id, name, args, &self.out)
+        } else if args.is_empty() {
+            answer(&self.out, &arity(name), false)
+        } else {
+            self.hub.subscribe(self.id, name, args, &self.out)
+        })
+    }
+
+    /// BLPOP and BRPOP: a pop, as soon as there is something or the time is up.
+    fn blocking_pop(&mut self, name: &str, args: &[Vec<u8>]) -> Reply {
+        let Some((timeout, keys)) = args.split_last().filter(|(_, keys)| !keys.is_empty()) else {
+            return arity(name);
+        };
+        let wait = match cmd::float(timeout) {
+            Some(t) if t < 0.0 => return Reply::err("ERR timeout is negative"),
+            Some(t) => Duration::try_from_secs_f64(t).ok(),
+            None => None,
+        };
+        let Some(wait) = wait else {
+            return Reply::err("ERR timeout is not a float or out of range");
+        };
+        let until = (!wait.is_zero()).then(|| Instant::now().checked_add(wait)).flatten();
+        loop {
+            // Counted before looking, so a push in between is not missed.
+            let seen = *lock(&self.pushes.count);
+            match self.read(&mut |c, now| list::ready(c, keys, now)) {
+                Ok(true) => match cmd::run(self, name, args) {
+                    Some(Reply::NilArray) | None => {} // another took it first
+                    Some(r) => return r,
+                },
+                Ok(false) => {}
+                Err(e) => return cmd::reply(Err(e)),
+            }
+            let left = until.map_or(POLL, |u| u.saturating_duration_since(Instant::now()));
+            if left.is_zero() || self.gone() {
+                return Reply::NilArray;
+            }
+            let count = lock(&self.pushes.count);
+            if *count == seen {
+                drop(self.pushes.more.wait_timeout(count, left.min(POLL)));
+            }
+        }
+    }
+
+    /// Whether the client hung up, while a command of it waits.
+    fn gone(&self) -> bool {
+        let w = lock(&self.out);
+        let stream = w.get_ref();
+        if stream.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let closed = matches!(stream.peek(&mut [0u8; 1]), Ok(0));
+        stream.set_nonblocking(false).is_err() || closed
     }
 
     fn dispatch(&mut self, name: &str, args: &[Vec<u8>]) -> Reply {
@@ -300,7 +409,38 @@ impl Session<'_> {
         if self.tx.queueing() && !matches!(name, "EXEC" | "DISCARD" | "MULTI" | "WATCH" | "QUIT") {
             return self.tx.queue(name, args);
         }
+        if !matches!(name, "PING" | "QUIT") && self.hub.listening(self.id) {
+            return Reply::err(format!(
+                "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed \
+                 in this context",
+                name.to_ascii_lowercase()
+            ));
+        }
+        let reply = self.command(name, args);
+        // What may have given a list its first item.
+        if matches!(
+            name,
+            "LPUSH" | "RPUSH" | "LMOVE" | "RPOPLPUSH" | "RENAME" | "RENAMENX" | "EXEC"
+        ) && !matches!(reply, Reply::Error(_))
+        {
+            *lock(&self.pushes.count) += 1;
+            self.pushes.more.notify_all();
+        }
+        reply
+    }
+
+    fn command(&mut self, name: &str, args: &[Vec<u8>]) -> Reply {
         match name {
+            "BLPOP" | "BRPOP" => self.blocking_pop(name, args),
+            "PUBLISH" => match args {
+                [channel, message] => self.hub.publish(channel, message),
+                _ => arity(name),
+            },
+            "PUBSUB" if !args.is_empty() => self.hub.pubsub(args),
+            "PING" if self.hub.listening(self.id) => Reply::Array(vec![
+                Reply::Bulk(b"pong".to_vec()),
+                Reply::Bulk(args.first().cloned().unwrap_or_default()),
+            ]),
             "MULTI" => self.tx.multi(),
             "DISCARD" => self.tx.discard(),
             "WATCH" if args.is_empty() => arity(name),

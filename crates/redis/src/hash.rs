@@ -2,7 +2,7 @@
 //! row of `bucketdb_kv`, so a hash expires, is renamed and deleted as any key.
 //! A hash left with no fields is deleted, as Redis does.
 
-use crate::cmd::{Error, NOT_INT, SYNTAX, Store, WRONGTYPE, entry, fail, float, fmt_float, int, upper};
+use crate::cmd::{Error, NOT_INT, SYNTAX, Store, WRONGTYPE, drop_parts, entry, fail, float, fmt_float, int, upper};
 use crate::keys;
 use crate::resp::Reply;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -25,7 +25,7 @@ fn create(c: &Connection, key: &[u8], now: i64) -> Result<(), Error> {
     if live(c, key, now)? {
         return Ok(());
     }
-    drop_fields(c, key)?;
+    drop_parts(c, key)?;
     c.prepare_cached(
         "INSERT INTO bucketdb_kv (key, type, value, expires_at) VALUES (?1, 1, x'', NULL)
          ON CONFLICT (key) DO UPDATE SET type = 1, value = x'', expires_at = NULL",

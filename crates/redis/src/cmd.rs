@@ -1,5 +1,5 @@
 //! The data commands, over the `bucketdb_kv` table (and `bucketdb_kv_hash` for
-//! the fields of hashes, in hash.rs).
+//! the fields of hashes, in hash.rs; `bucketdb_kv_list` for lists, in list.rs).
 //!
 //! A key lives while `expires_at` (milliseconds since the epoch) is NULL or after
 //! now: every read filters on it, so a key is gone the moment it expires, whether
@@ -8,6 +8,7 @@
 
 use crate::hash;
 use crate::keys;
+use crate::list;
 use crate::resp::Reply;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -19,11 +20,14 @@ CREATE TABLE IF NOT EXISTS bucketdb_kv (
 CREATE INDEX IF NOT EXISTS bucketdb_kv_expires ON bucketdb_kv (expires_at) WHERE expires_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bucketdb_kv_hash (
   key BLOB NOT NULL, field BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY (key, field)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bucketdb_kv_list (
+  key BLOB NOT NULL, pos INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (key, pos)
 ) WITHOUT ROWID;";
 
 /// The tables in the connection's temp schema, for a version of the past made
 /// before there were: they read as empty. By name, each to make when missing.
-pub const TEMP_TABLES: [(&str, &str); 2] = [
+pub const TEMP_TABLES: [(&str, &str); 3] = [
     (
         "bucketdb_kv",
         "CREATE TEMP TABLE bucketdb_kv (
@@ -34,6 +38,12 @@ pub const TEMP_TABLES: [(&str, &str); 2] = [
         "bucketdb_kv_hash",
         "CREATE TEMP TABLE bucketdb_kv_hash (
            key BLOB NOT NULL, field BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY (key, field)
+         ) WITHOUT ROWID;",
+    ),
+    (
+        "bucketdb_kv_list",
+        "CREATE TEMP TABLE bucketdb_kv_list (
+           key BLOB NOT NULL, pos INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (key, pos)
          ) WITHOUT ROWID;",
     ),
 ];
@@ -118,9 +128,15 @@ fn string(c: &Connection, key: &[u8], now: i64) -> Result<Option<Entry>, Error> 
     }
 }
 
+/// Deletes what a hash or a list keeps outside its key's row.
+pub(crate) fn drop_parts(c: &Connection, key: &[u8]) -> rusqlite::Result<()> {
+    hash::drop_fields(c, key)?;
+    list::drop_items(c, key)
+}
+
 /// Sets key to a string, over whatever it was (a hash's fields go).
 fn put(c: &Connection, key: &[u8], value: &[u8], expires_at: Option<i64>) -> rusqlite::Result<()> {
-    hash::drop_fields(c, key)?;
+    drop_parts(c, key)?;
     c.prepare_cached(
         "INSERT INTO bucketdb_kv (key, type, value, expires_at) VALUES (?1, 0, ?2, ?3)
          ON CONFLICT (key) DO UPDATE SET type = 0, value = excluded.value, expires_at = excluded.expires_at",
@@ -135,7 +151,7 @@ fn remove(c: &Connection, key: &[u8], now: i64) -> rusqlite::Result<bool> {
         .prepare_cached(&format!("DELETE FROM bucketdb_kv WHERE key = ?1 AND {LIVE}"))?
         .execute(params![key, now])?;
     if n > 0 {
-        hash::drop_fields(c, key)?;
+        drop_parts(c, key)?;
     }
     Ok(n > 0)
 }
@@ -241,6 +257,12 @@ pub fn check(name: &str, args: &[Vec<u8>]) -> Option<Result<(), Reply>> {
         "HMGET" | "HDEL" | "HSCAN" => (2, true),
         "HSET" | "HMSET" => (3, true),
         "HSETNX" | "HINCRBY" | "HINCRBYFLOAT" => (3, false),
+        "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "BLPOP" | "BRPOP" => (2, true),
+        "LPOP" | "RPOP" if args.len() <= 2 => (1, true),
+        "LPOP" | "RPOP" | "LLEN" => (1, false),
+        "LINDEX" | "RPOPLPUSH" => (2, false),
+        "LRANGE" | "LSET" | "LREM" | "LTRIM" => (3, false),
+        "LMOVE" => (4, false),
         _ => return None,
     };
     let odd = name.starts_with("MSET") && args.len() % 2 == 1;
@@ -258,6 +280,9 @@ pub fn run(s: &mut impl Store, name: &str, args: &[Vec<u8>]) -> Option<Reply> {
         return Some(e);
     }
     if let Some(r) = hash::run(s, name, args) {
+        return Some(reply(r));
+    }
+    if let Some(r) = list::run(s, name, args) {
         return Some(reply(r));
     }
     let result = match name {
@@ -508,6 +533,7 @@ fn kind(s: &mut impl Store, key: &[u8]) -> Result<Reply, Error> {
                 None => "none",
                 Some(e) if e.kind == STRING => "string",
                 Some(e) if e.kind == hash::HASH => "hash",
+                Some(e) if e.kind == list::LIST => "list",
                 Some(_) => "unknown",
             }
             .into(),

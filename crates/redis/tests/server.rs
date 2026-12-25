@@ -361,3 +361,63 @@ fn optimistic_increments() {
     }
     assert_eq!(Client::new(&addr).cmd(&["GET", "n"]), "\"200\"");
 }
+
+#[test]
+fn blocked_pops_wait_for_a_push() {
+    let addr = start(None, 1, false);
+    let c = &mut Client::new(&addr);
+    let started = std::time::Instant::now();
+    assert_eq!(c.cmd(&["BRPOP", "jobs", "0.2"]), "nil");
+    assert!(started.elapsed().as_millis() >= 200);
+    let waiting: Vec<_> = (0..3)
+        .map(|_| {
+            let addr = addr.clone();
+            std::thread::spawn(move || Client::new(&addr).cmd(&["BRPOP", "none", "jobs", "5"]))
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(c.cmd(&["LPUSH", "jobs", "a", "b", "c"]), ":3");
+    let mut got: Vec<_> = waiting.into_iter().map(|t| t.join().unwrap()).collect();
+    got.sort();
+    assert_eq!(got, ["[\"jobs\", \"a\"]", "[\"jobs\", \"b\"]", "[\"jobs\", \"c\"]"]);
+    assert_eq!(c.cmd(&["EXISTS", "jobs"]), ":0");
+    // In a transaction it does not wait.
+    c.cmd(&["MULTI"]);
+    assert_eq!(c.cmd(&["BLPOP", "jobs", "0"]), "+QUEUED");
+    assert_eq!(c.cmd(&["EXEC"]), "[nil]");
+    c.cmd(&["SET", "s", "v"]);
+    assert!(c.cmd(&["BLPOP", "s", "0"]).starts_with("-WRONGTYPE"));
+    assert!(c.cmd(&["BLPOP", "s", "x"]).starts_with("-ERR timeout"));
+}
+
+#[test]
+fn publishes_to_who_listens() {
+    let addr = start(None, 1, false);
+    let (a, b, c) = (
+        &mut Client::new(&addr),
+        &mut Client::new(&addr),
+        &mut Client::new(&addr),
+    );
+    a.send(&["SUBSCRIBE", "news", "live:1"]);
+    assert_eq!(a.reply(), "[\"subscribe\", \"news\", :1]");
+    assert_eq!(a.reply(), "[\"subscribe\", \"live:1\", :2]");
+    assert_eq!(b.cmd(&["PSUBSCRIBE", "live:*"]), "[\"psubscribe\", \"live:*\", :1]");
+    assert_eq!(c.cmd(&["PUBLISH", "live:1", "hi"]), ":2");
+    assert_eq!(c.cmd(&["PUBLISH", "nobody", "hi"]), ":0");
+    assert_eq!(a.reply(), "[\"message\", \"live:1\", \"hi\"]");
+    assert_eq!(b.reply(), "[\"pmessage\", \"live:*\", \"live:1\", \"hi\"]");
+    assert_eq!(c.cmd(&["PUBSUB", "NUMSUB", "news"]), "[\"news\", :1]");
+    assert_eq!(a.cmd(&["PING"]), "[\"pong\", \"\"]");
+    assert!(a.cmd(&["GET", "k"]).starts_with("-ERR Can't execute 'get'"));
+    a.send(&["UNSUBSCRIBE"]);
+    assert_eq!(a.reply(), "[\"unsubscribe\", \"live:1\", :1]");
+    assert_eq!(a.reply(), "[\"unsubscribe\", \"news\", :0]");
+    assert_eq!(a.cmd(&["PING"]), "+PONG");
+    // A hundred in order.
+    for i in 0..100 {
+        c.cmd(&["PUBLISH", "live:2", &i.to_string()]);
+    }
+    for i in 0..100 {
+        assert_eq!(b.reply(), format!("[\"pmessage\", \"live:*\", \"live:2\", \"{i}\"]"));
+    }
+}

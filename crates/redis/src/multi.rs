@@ -1,13 +1,14 @@
 //! MULTI, EXEC, DISCARD, WATCH: commands queued, then run together as one
 //! transaction, one commit.
 //!
-//! WATCH keeps a fingerprint of each key (its type, value, expiry and a hash's
-//! fields); EXEC compares them inside its own transaction, before running
+//! WATCH keeps a fingerprint of each key (its type, value, expiry, and a hash's
+//! fields or a list's items); EXEC compares them inside its own transaction, before running
 //! anything, and answers a null array when one changed. Unlike Redis, a key
 //! changed and then changed back reads as unchanged.
 
 use crate::cmd::{self, Error, Store};
 use crate::hash::{self, HASH};
+use crate::list::{self, LIST};
 use crate::resp::Reply;
 use crate::server::{Cursors, load_cursor, save_cursor, unknown};
 use rusqlite::Connection;
@@ -117,6 +118,8 @@ pub fn fingerprint(c: &Connection, key: &[u8], now: i64) -> rusqlite::Result<u64
             (e.kind, &e.value, e.expires_at).hash(&mut h);
             if e.kind == HASH {
                 hash::fields(c, key, None, usize::MAX)?.hash(&mut h);
+            } else if e.kind == LIST {
+                list::items(c, key, 0, -1)?.hash(&mut h);
             }
         }
     }

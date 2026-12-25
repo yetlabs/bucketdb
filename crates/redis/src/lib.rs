@@ -12,7 +12,9 @@ mod docs;
 mod group;
 mod hash;
 mod keys;
+mod list;
 mod multi;
+mod pubsub;
 mod resp;
 mod server;
 
