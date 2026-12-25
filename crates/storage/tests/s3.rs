@@ -5,6 +5,7 @@
 // The helpers below the tests fail the test they serve, as an assert would.
 #![allow(clippy::unwrap_used)]
 
+use bucketdb_storage::bucket::Bucket;
 use bucketdb_storage::{Remote, past, store, sync, vfs};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Case {
     remote: Remote,
-    s3: Arc<bucketdb_storage::s3::Client>,
+    s3: Arc<dyn Bucket>,
     dir: PathBuf,
 }
 
@@ -25,7 +26,7 @@ impl Case {
         };
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let remote = Remote::parse(&format!("s3://{bucket}/test/{nanos}/{name}")).unwrap();
-        let s3 = remote.client().unwrap();
+        let s3 = remote.open().unwrap();
         let dir = std::env::temp_dir().join(format!("bucketdb-test-{nanos}-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         Some(Case { remote, s3, dir })
@@ -36,11 +37,11 @@ impl Case {
     }
 
     fn import(&self, file: &str, replace: bool) -> std::io::Result<()> {
-        sync::import(&self.s3, &self.remote.db, file, replace, 4, 4)
+        sync::import(self.s3.as_ref(), &self.remote.db, file, replace, 4, 4)
     }
 
     fn manifest(&self) -> store::Manifest {
-        store::fetch_manifest(&self.s3, &self.remote.db)
+        store::fetch_manifest(self.s3.as_ref(), &self.remote.db)
             .unwrap()
             .unwrap()
             .manifest
@@ -83,7 +84,7 @@ fn import_then_export_gives_the_file_back() {
     sqlite(&src, 5_000);
     t.import(&src, false).unwrap();
     assert_eq!(t.manifest().synced, Some(sync::digest(&src).unwrap()));
-    sync::export(&t.s3, &t.remote.db, &out, 4).unwrap();
+    sync::export(t.s3.as_ref(), &t.remote.db, &out, 4).unwrap();
     assert!(same_bytes(&src, &out));
     // A second import over it is refused.
     assert!(t.import(&src, false).is_err());
@@ -103,17 +104,17 @@ fn upsert_sends_only_the_changed_pages() {
     drop(c);
 
     let before = t.manifest();
-    sync::upsert(&t.s3, &t.remote.db, &base, &updated).unwrap();
+    sync::upsert(t.s3.as_ref(), &t.remote.db, &base, &updated).unwrap();
     let after = t.manifest();
     assert_eq!(after.version, before.version + 1);
     let sent: usize = after.segments.iter().map(|s| s.pages.len()).sum();
     assert!(sent > 0 && sent < 10, "{sent} pages for three rows");
     assert_eq!(after.synced, Some(sync::digest(&updated).unwrap()));
 
-    sync::export(&t.s3, &t.remote.db, &out, 4).unwrap();
+    sync::export(t.s3.as_ref(), &t.remote.db, &out, 4).unwrap();
     assert!(same_bytes(&updated, &out));
     // The bucket is no longer base: an upsert from it is refused.
-    assert!(sync::upsert(&t.s3, &t.remote.db, &base, &updated).is_err());
+    assert!(sync::upsert(t.s3.as_ref(), &t.remote.db, &base, &updated).is_err());
 }
 
 #[test]
@@ -127,7 +128,7 @@ fn replace_swaps_the_whole_file() {
     let m = t.manifest();
     assert_eq!(m.version, 2);
     assert_eq!(m.synced, Some(sync::digest(&b).unwrap()));
-    sync::export(&t.s3, &t.remote.db, &out, 4).unwrap();
+    sync::export(t.s3.as_ref(), &t.remote.db, &out, 4).unwrap();
     assert!(same_bytes(&b, &out));
 }
 
@@ -155,7 +156,7 @@ fn sqlite_commits_through_the_vfs() {
     assert_eq!(m.version, 2);
     assert_eq!(m.segments.len(), 1);
     assert_eq!(m.synced, None);
-    assert!(sync::upsert(&t.s3, &t.remote.db, &src, &src).is_err());
+    assert!(sync::upsert(t.s3.as_ref(), &t.remote.db, &src, &src).is_err());
 
     // A second connection, as another client would, sees the row.
     let c2 = Connection::open(Path::new(&paths[0])).unwrap();
@@ -172,17 +173,17 @@ fn sqlite_commits_through_the_vfs() {
     // other sidecar's commit.
     c.execute("INSERT INTO t VALUES (1001, 'ours, first')", []).unwrap();
     let (cur, upd) = (t.file("cur.sqlite"), t.file("upd.sqlite"));
-    sync::export(&t.s3, &t.remote.db, &cur, 4).unwrap();
+    sync::export(t.s3.as_ref(), &t.remote.db, &cur, 4).unwrap();
     std::fs::copy(&cur, &upd).unwrap();
     Connection::open(&upd)
         .unwrap()
         .execute("UPDATE t SET v = 'from the other sidecar' WHERE id = 1000", [])
         .unwrap();
-    sync::upsert(&t.s3, &t.remote.db, &cur, &upd).unwrap();
+    sync::upsert(t.s3.as_ref(), &t.remote.db, &cur, &upd).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1500));
     c.execute("INSERT INTO t VALUES (1002, 'ours, again')", []).unwrap();
     let out = t.file("after.sqlite");
-    sync::export(&t.s3, &t.remote.db, &out, 4).unwrap();
+    sync::export(t.s3.as_ref(), &t.remote.db, &out, 4).unwrap();
     let after = Connection::open(&out).unwrap();
     let theirs: String = after
         .query_row("SELECT v FROM t WHERE id = 1000", [], |r| r.get(0))
@@ -213,27 +214,27 @@ fn a_version_of_the_past_comes_back() {
 
     // A commit that deletes most rows, then a compaction, its leftovers deleted.
     let (cur, upd) = (case.file("cur.sqlite"), case.file("upd.sqlite"));
-    sync::export(&case.s3, &case.remote.db, &cur, 4).unwrap();
+    sync::export(case.s3.as_ref(), &case.remote.db, &cur, 4).unwrap();
     std::fs::copy(&cur, &upd).unwrap();
     Connection::open(&upd)
         .unwrap()
         .execute("DELETE FROM t WHERE id > 10", [])
         .unwrap();
-    sync::upsert(&case.s3, &case.remote.db, &cur, &upd).unwrap();
+    sync::upsert(case.s3.as_ref(), &case.remote.db, &cur, &upd).unwrap();
     let opts = store::Options::from_env();
     let live = store::RemoteDb::open(&case.remote.db, case.s3.clone(), opts.clone()).unwrap();
     live.compact().unwrap();
-    store::collect_garbage(&case.s3, &case.remote.db, std::time::Duration::ZERO, &[]).unwrap();
-    sync::export(&case.s3, &case.remote.db, &cur, 4).unwrap();
+    store::collect_garbage(case.s3.as_ref(), &case.remote.db, std::time::Duration::ZERO, &[]).unwrap();
+    sync::export(case.s3.as_ref(), &case.remote.db, &cur, 4).unwrap();
     assert_eq!(rows(&cur), 11);
 
-    let list = past::versions(&case.s3, &case.remote.db, 0).unwrap();
+    let list = past::versions(case.s3.as_ref(), &case.remote.db, 0).unwrap();
     assert!(list.len() >= 2 && list[0].latest && !list[1].latest, "{list:?}");
 
     // As it was then: exported whole, and read only.
-    let snap = past::at(&case.s3, &case.remote.db, &before).unwrap();
+    let snap = past::at(case.s3.as_ref(), &case.remote.db, &before).unwrap();
     let old = case.file("old.sqlite");
-    past::export_at(&case.s3, &snap, &old, 4).unwrap();
+    past::export_at(case.s3.as_ref(), &snap, &old, 4).unwrap();
     assert_eq!(rows(&old), 50);
     let pinned = store::RemoteDb::open_pinned(&case.remote.db, case.s3.clone(), opts, snap).unwrap();
     let base = pinned.snapshot().unwrap();
@@ -244,7 +245,7 @@ fn a_version_of_the_past_comes_back() {
     );
 
     // Restored: the current version again.
-    past::restore(&case.s3, &case.remote.db, &before, 4, 4).unwrap();
-    sync::export(&case.s3, &case.remote.db, &cur, 4).unwrap();
+    past::restore(case.s3.as_ref(), &case.remote.db, &before, 4, 4).unwrap();
+    sync::export(case.s3.as_ref(), &case.remote.db, &cur, 4).unwrap();
     assert_eq!(rows(&cur), 50);
 }

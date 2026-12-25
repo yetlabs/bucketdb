@@ -36,7 +36,7 @@ fails; run it after touching the commit path. It starts a MinIO of its own.
 ## Principles
 
 - BucketDB must stay as small as possible: no new dependency without a strong
-  reason, no AWS SDK (the S3 client is hand-written SigV4), the release binary
+  reason, no cloud's SDK (the calls are signed by hand, `http.rs`), the release binary
   is built for size.
 - Every `unsafe` block carries a `// SAFETY:` comment saying why it holds.
 - No `unwrap`, `expect` or `panic!` on server paths; return errors.

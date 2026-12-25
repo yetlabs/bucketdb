@@ -9,7 +9,7 @@
 //! commit through a sidecar clears `synced`, so upsert never overwrites a change it
 //! has not seen.
 
-use crate::s3::{Client, Cond, Get, Put};
+use crate::bucket::{Bucket, Cond, Get, Put};
 use crate::store::{self, Manifest, Segment, Snapshot};
 use ring::digest;
 use std::collections::BTreeMap;
@@ -85,30 +85,32 @@ pub fn digest(path: &str) -> io::Result<String> {
     Ok(hex::encode(hash.finish()))
 }
 
-fn current(s3: &Client, db: &str) -> io::Result<Snapshot> {
-    store::fetch_manifest(s3, db)?.ok_or_else(|| io::Error::other(format!("s3://{}/{db} does not exist", s3.bucket())))
+fn current(bucket: &dyn Bucket, db: &str) -> io::Result<Snapshot> {
+    store::fetch_manifest(bucket, db)?.ok_or_else(|| io::Error::other(format!("{}/{db} does not exist", bucket.url())))
 }
 
 /// Writes the bucket's current version of db to file, and pins it (see the module).
 ///
 /// # Errors
 ///
-/// On S3 or disk errors, or when a commit lands while it downloads.
-pub fn export(s3: &Client, db: &str, file: &str, threads: u64) -> io::Result<()> {
-    let snap = current(s3, db)?;
+/// On bucket or disk errors, or when a commit lands while it downloads.
+pub fn export(bucket: &dyn Bucket, db: &str, file: &str, threads: u64) -> io::Result<()> {
+    let snap = current(bucket, db)?;
     let started = Instant::now();
-    write_file(s3, &snap, file, threads, false)?;
+    write_file(bucket, &snap, file, threads, false)?;
     let m = &snap.manifest;
     let sum = digest(file)?;
     if m.synced.as_deref() != Some(sum.as_str()) {
         let mut pinned = m.clone();
         pinned.synced = Some(sum);
         let json = serde_json::to_vec(&pinned).map_err(io::Error::other)?;
-        if let Put::PreconditionFailed { .. } = s3.put(&store::manifest_key(db), &json, Cond::IfMatch(&snap.etag))? {
+        if let Put::PreconditionFailed { .. } =
+            bucket.put(&store::manifest_key(db), &json, Cond::IfMatch(&snap.etag))?
+        {
             return Err(io::Error::other(format!(
-                "{file} holds v{}, but s3://{}/{db} changed meanwhile: export again",
+                "{file} holds v{}, but {}/{db} changed meanwhile: export again",
                 m.version,
-                s3.bucket()
+                bucket.url()
             )));
         }
     }
@@ -122,13 +124,13 @@ pub fn export(s3: &Client, db: &str, file: &str, threads: u64) -> io::Result<()>
 ///
 /// # Errors
 ///
-/// On S3 or disk errors.
-pub fn write_file(s3: &Client, snap: &Snapshot, file: &str, threads: u64, past: bool) -> io::Result<()> {
+/// On bucket or disk errors.
+pub fn write_file(bucket: &dyn Bucket, snap: &Snapshot, file: &str, threads: u64, past: bool) -> io::Result<()> {
     let get = |key: &str| -> io::Result<Vec<u8>> {
         if past {
-            return crate::past::get_any(s3, key, None);
+            return crate::past::get_any(bucket, key, None);
         }
-        match s3.get(key, None, None)? {
+        match bucket.get(key, None, None)? {
             Get::Found { body, .. } => Ok(body),
             _ => Err(io::Error::other(format!("{key}: missing"))),
         }
@@ -140,8 +142,8 @@ pub fn write_file(s3: &Client, snap: &Snapshot, file: &str, threads: u64, past: 
     out.set_len(m.page_count * ps)?;
     let base_chunks = m.base_pages.min(m.page_count).div_ceil(cp);
     log::info!(
-        "export s3://{} v{} -> {file}: {} pages, {base_chunks} chunks, {} segments",
-        s3.bucket(),
+        "export {} v{} -> {file}: {} pages, {base_chunks} chunks, {} segments",
+        bucket.url(),
         m.version,
         m.page_count,
         m.segments.len()
@@ -190,13 +192,13 @@ pub fn write_file(s3: &Client, snap: &Snapshot, file: &str, threads: u64, past: 
 /// # Errors
 ///
 /// When base is not the bucket's current version, the files are not SQLite with the
-/// same page size, a commit lands meanwhile, or on S3 and disk errors.
-pub fn upsert(s3: &Client, db: &str, base: &str, updated: &str) -> io::Result<()> {
+/// same page size, a commit lands meanwhile, or on bucket and disk errors.
+pub fn upsert(bucket: &dyn Bucket, db: &str, base: &str, updated: &str) -> io::Result<()> {
     no_wal(base)?;
     no_wal(updated)?;
-    let snap = current(s3, db)?;
+    let snap = current(bucket, db)?;
     let m = &snap.manifest;
-    let url = format!("s3://{}/{db}", s3.bucket());
+    let url = format!("{}/{db}", bucket.url());
     let (bf, uf) = (File::open(base)?, File::open(updated)?);
     let ps = page_size(&bf, base)?;
     if page_size(&uf, updated)? != ps || ps != snap.page_size() {
@@ -237,7 +239,7 @@ pub fn upsert(s3: &Client, db: &str, base: &str, updated: &str) -> io::Result<()
             crate::process_tag(),
             segments.len()
         );
-        s3.put(&key, body, Cond::None)?;
+        bucket.put(&key, body, Cond::None)?;
         segments.push(Segment {
             version,
             key,
@@ -284,11 +286,12 @@ pub fn upsert(s3: &Client, db: &str, base: &str, updated: &str) -> io::Result<()
     manifest.segments.extend(segments.iter().cloned());
     manifest.synced = Some(digest(updated)?);
     let json = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-    if let Put::PreconditionFailed { resent } = s3.put(&store::manifest_key(db), &json, Cond::IfMatch(&snap.etag))?
-        && !(resent && upsert_landed(s3, db, &manifest, &segments)?)
+    if let Put::PreconditionFailed { resent } =
+        bucket.put(&store::manifest_key(db), &json, Cond::IfMatch(&snap.etag))?
+        && !(resent && upsert_landed(bucket, db, &manifest, &segments)?)
     {
         for seg in &segments {
-            let _ = s3.delete(&seg.key);
+            let _ = bucket.delete(&seg.key);
         }
         return Err(io::Error::other(format!(
             "{url} changed while uploading: export it and run again"
@@ -315,8 +318,15 @@ pub fn upsert(s3: &Client, db: &str, base: &str, updated: &str) -> io::Result<()
 /// # Errors
 ///
 /// When the file is not SQLite or has a WAL, the database exists (without replace),
-/// the page size differs from the one replaced, or on S3 and disk errors.
-pub fn import(s3: &Client, db: &str, file: &str, replace: bool, chunk_pages: u64, threads: u64) -> io::Result<()> {
+/// the page size differs from the one replaced, or on bucket and disk errors.
+pub fn import(
+    bucket: &dyn Bucket,
+    db: &str,
+    file: &str,
+    replace: bool,
+    chunk_pages: u64,
+    threads: u64,
+) -> io::Result<()> {
     no_wal(file)?;
     let f = File::open(file)?;
     let len = f.metadata()?.len();
@@ -324,12 +334,12 @@ pub fn import(s3: &Client, db: &str, file: &str, replace: bool, chunk_pages: u64
     let pages = len / ps;
     let chunk_pages = chunk_pages.max(1);
     let chunks = pages.div_ceil(chunk_pages);
-    let url = format!("s3://{}/{db}", s3.bucket());
+    let url = format!("{}/{db}", bucket.url());
     // A replace finds its bucket there — and a key that may not make buckets.
     if !replace {
-        s3.create_bucket()?;
+        bucket.create()?;
     }
-    if !replace && store::fetch_manifest(s3, db)?.is_some() {
+    if !replace && store::fetch_manifest(bucket, db)?.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{url} already exists: upsert or import --replace updates it"),
@@ -357,7 +367,7 @@ pub fn import(s3: &Client, db: &str, file: &str, replace: bool, chunk_pages: u64
                         if c == 0 {
                             rollback_mode(&mut buf);
                         }
-                        s3.put(&format!("{base}/{c:08}"), &buf[..n], Cond::None)?;
+                        bucket.put(&format!("{base}/{c:08}"), &buf[..n], Cond::None)?;
                         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                         if d.is_multiple_of((chunks / 20).max(1)) {
                             let mb = (d * chunk_pages * ps) as f64 / 1e6;
@@ -386,9 +396,9 @@ pub fn import(s3: &Client, db: &str, file: &str, replace: bool, chunk_pages: u64
         ..Default::default()
     };
     if replace {
-        replace_manifest(s3, db, manifest, &base, chunks)?;
+        replace_manifest(bucket, db, manifest, &base, chunks)?;
     } else {
-        store::create(s3, db, &manifest)?;
+        store::create(bucket, db, &manifest)?;
     }
     log::info!("uploaded in {:.1}s", started.elapsed().as_secs_f64());
     Ok(())
@@ -396,8 +406,8 @@ pub fn import(s3: &Client, db: &str, file: &str, replace: bool, chunk_pages: u64
 
 /// Whether an upsert answered 412 is in the bucket all the same: its first PUT landed
 /// and the answer was lost.
-fn upsert_landed(s3: &Client, db: &str, sent: &Manifest, segments: &[Segment]) -> io::Result<bool> {
-    let Some(now) = store::fetch_manifest(s3, db)? else {
+fn upsert_landed(bucket: &dyn Bucket, db: &str, sent: &Manifest, segments: &[Segment]) -> io::Result<bool> {
+    let Some(now) = store::fetch_manifest(bucket, db)? else {
         return Ok(false);
     };
     match segments.first() {
@@ -411,14 +421,14 @@ fn upsert_landed(s3: &Client, db: &str, sent: &Manifest, segments: &[Segment]) -
 }
 
 /// Swaps the manifest to a freshly uploaded base, over whatever version is there.
-fn replace_manifest(s3: &Client, db: &str, mut manifest: Manifest, base: &str, chunks: u64) -> io::Result<()> {
-    let url = format!("s3://{}/{db}", s3.bucket());
+fn replace_manifest(bucket: &dyn Bucket, db: &str, mut manifest: Manifest, base: &str, chunks: u64) -> io::Result<()> {
+    let url = format!("{}/{db}", bucket.url());
     for _ in 0..8 {
-        let Some(old) = store::fetch_manifest(s3, db)? else {
-            return store::create(s3, db, &manifest);
+        let Some(old) = store::fetch_manifest(bucket, db)? else {
+            return store::create(bucket, db, &manifest);
         };
         if old.manifest.page_size != manifest.page_size {
-            delete_chunks(s3, base, chunks);
+            delete_chunks(bucket, base, chunks);
             return Err(io::Error::other(format!(
                 "{url} has pages of {} B, the file of {} B: open sidecars could not follow; import under another path",
                 old.manifest.page_size, manifest.page_size
@@ -426,10 +436,12 @@ fn replace_manifest(s3: &Client, db: &str, mut manifest: Manifest, base: &str, c
         }
         manifest.version = old.manifest.version + 1;
         let json = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-        let landed = match s3.put(&store::manifest_key(db), &json, Cond::IfMatch(&old.etag))? {
+        let landed = match bucket.put(&store::manifest_key(db), &json, Cond::IfMatch(&old.etag))? {
             Put::Done { .. } => true,
             // This upload's base named there: it landed, and its answer was lost.
-            Put::PreconditionFailed { .. } => store::fetch_manifest(s3, db)?.is_some_and(|s| s.manifest.base == base),
+            Put::PreconditionFailed { .. } => {
+                store::fetch_manifest(bucket, db)?.is_some_and(|s| s.manifest.base == base)
+            }
         };
         if landed {
             let now = store::now_unix();
@@ -437,20 +449,20 @@ fn replace_manifest(s3: &Client, db: &str, mut manifest: Manifest, base: &str, c
                 .into_iter()
                 .map(|key| store::Retired { key, at: now })
                 .collect();
-            if let Err(e) = store::collect_garbage(s3, db, store::Options::from_env().grace, &retired) {
+            if let Err(e) = store::collect_garbage(bucket, db, store::Options::from_env().grace, &retired) {
                 log::warn!("{url}: gc: {e}");
             }
             log::info!("{url}: v{} replaces v{}", manifest.version, old.manifest.version);
             return Ok(());
         }
     }
-    delete_chunks(s3, base, chunks);
+    delete_chunks(bucket, base, chunks);
     Err(io::Error::other(format!("{url} kept changing; nothing replaced")))
 }
 
-fn delete_chunks(s3: &Client, base: &str, chunks: u64) {
+fn delete_chunks(bucket: &dyn Bucket, base: &str, chunks: u64) {
     for c in 0..chunks {
-        let _ = s3.delete(&format!("{base}/{c:08}"));
+        let _ = bucket.delete(&format!("{base}/{c:08}"));
     }
 }
 
@@ -458,10 +470,10 @@ fn delete_chunks(s3: &Client, base: &str, chunks: u64) {
 ///
 /// # Errors
 ///
-/// When it exists, or on S3 errors.
-pub fn create(s3: &Client, db: &str, chunk_pages: u64) -> io::Result<()> {
-    s3.create_bucket()?;
-    store::create(s3, db, &empty(db, chunk_pages))
+/// When it exists, or on the bucket's errors.
+pub fn create(bucket: &dyn Bucket, db: &str, chunk_pages: u64) -> io::Result<()> {
+    bucket.create()?;
+    store::create(bucket, db, &empty(db, chunk_pages))
 }
 
 /// An empty database, unless the bucket holds one already: what a sidecar given
@@ -472,12 +484,12 @@ pub fn create(s3: &Client, db: &str, chunk_pages: u64) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// On S3 errors.
-pub fn ensure(s3: &Client, db: &str, chunk_pages: u64) -> io::Result<()> {
-    if store::fetch_manifest(s3, db)?.is_some() {
+/// On the bucket's errors.
+pub fn ensure(bucket: &dyn Bucket, db: &str, chunk_pages: u64) -> io::Result<()> {
+    if store::fetch_manifest(bucket, db)?.is_some() {
         return Ok(());
     }
-    match s3.put(
+    match bucket.put(
         &store::manifest_key(db),
         &serde_json::to_vec(&empty(db, chunk_pages)).map_err(io::Error::other)?,
         Cond::IfNoneMatch,

@@ -4,7 +4,9 @@
 // The helpers below the tests fail the test they serve, as an assert would.
 #![allow(clippy::unwrap_used)]
 
-use bucketdb_storage::{s3, store, sync, vfs};
+use bucketdb_storage::bucket::{Bucket, Config};
+use bucketdb_storage::s3::S3;
+use bucketdb_storage::{store, sync, vfs};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -23,18 +25,18 @@ enum Fault {
 
 /// One bucket in memory, over HTTP: GET (ranges, If-None-Match), conditional PUT, DELETE.
 #[derive(Default)]
-struct Bucket {
+struct Fake {
     objects: Mutex<HashMap<String, (Vec<u8>, String)>>,
     /// The next PUT of a path containing the text fails so.
     fault: Mutex<Option<(&'static str, Fault)>>,
     requests: AtomicU64,
 }
 
-impl Bucket {
-    fn start() -> (Arc<Bucket>, Arc<s3::Client>) {
+impl Fake {
+    fn start() -> (Arc<Fake>, Arc<dyn Bucket>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let bucket = Arc::new(Bucket::default());
+        let bucket = Arc::new(Fake::default());
         let b = bucket.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -42,7 +44,7 @@ impl Bucket {
                 std::thread::spawn(move || b.answer(&stream.unwrap()));
             }
         });
-        let client = s3::Client::new(s3::Config {
+        let client = S3::new(Config {
             endpoint,
             bucket: "b".into(),
             region: "us-east-1".into(),
@@ -161,7 +163,7 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
-fn open(s3: &Arc<s3::Client>, db: &str) -> store::RemoteDb {
+fn open(s3: &Arc<dyn Bucket>, db: &str) -> store::RemoteDb {
     store::RemoteDb::open(db, s3.clone(), store::Options::from_env()).unwrap()
 }
 
@@ -178,7 +180,7 @@ fn put(db: &store::RemoteDb, pgno: u64, byte: u8, count: u64) {
 }
 
 /// Page pgno as a sidecar that starts now reads it.
-fn read(s3: &Arc<s3::Client>, db: &str, pgno: u64) -> u8 {
+fn read(s3: &Arc<dyn Bucket>, db: &str, pgno: u64) -> u8 {
     let fresh = open(s3, db);
     let mut out = page(0);
     fresh.read_page(&fresh.snapshot().unwrap(), pgno, &mut out).unwrap();
@@ -187,8 +189,8 @@ fn read(s3: &Arc<s3::Client>, db: &str, pgno: u64) -> u8 {
 
 #[test]
 fn a_commit_whose_answer_was_lost_is_a_commit() {
-    let (bucket, s3) = Bucket::start();
-    sync::create(&s3, "db", 4).unwrap();
+    let (bucket, s3) = Fake::start();
+    sync::create(s3.as_ref(), "db", 4).unwrap();
     let db = open(&s3, "db");
     put(&db, 2, 1, 4);
     bucket.fail_next("manifest.json", Fault::LoseAnswer);
@@ -203,8 +205,8 @@ fn a_commit_whose_answer_was_lost_is_a_commit() {
 
 #[test]
 fn a_compaction_whose_answer_was_lost_keeps_its_chunks() {
-    let (bucket, s3) = Bucket::start();
-    sync::create(&s3, "db", 4).unwrap();
+    let (bucket, s3) = Fake::start();
+    sync::create(s3.as_ref(), "db", 4).unwrap();
     let db = open(&s3, "db");
     put(&db, 2, 1, 4);
     put(&db, 3, 2, 4);
@@ -216,8 +218,8 @@ fn a_compaction_whose_answer_was_lost_keeps_its_chunks() {
 
 #[test]
 fn a_race_lost_to_this_process_asks_nothing_of_the_bucket() {
-    let (bucket, s3) = Bucket::start();
-    sync::create(&s3, "db", 4).unwrap();
+    let (bucket, s3) = Fake::start();
+    sync::create(s3.as_ref(), "db", 4).unwrap();
     let db = open(&s3, "db");
     put(&db, 2, 1, 4);
     let base = db.snapshot().unwrap();
@@ -238,8 +240,8 @@ fn a_race_lost_to_this_process_asks_nothing_of_the_bucket() {
 /// Its version was folded and forgotten since, but nothing was sent twice: no doubt.
 #[test]
 fn a_sidecar_far_behind_loses_the_race() {
-    let (_, s3) = Bucket::start();
-    sync::create(&s3, "db", 4).unwrap();
+    let (_, s3) = Fake::start();
+    sync::create(s3.as_ref(), "db", 4).unwrap();
     let (behind, db) = (open(&s3, "db"), open(&s3, "db"));
     let base = behind.snapshot().unwrap();
     for byte in 1..4 {
@@ -258,7 +260,7 @@ fn a_sidecar_far_behind_loses_the_race() {
 
 #[test]
 fn an_upload_whose_answer_was_lost_is_kept() {
-    let (bucket, s3) = Bucket::start();
+    let (bucket, s3) = Fake::start();
     let d = dir("upload");
     let file = |n: &str| d.join(n).to_string_lossy().into_owned();
     let (a, b, out) = (file("a"), file("b"), file("out"));
@@ -266,22 +268,22 @@ fn an_upload_whose_answer_was_lost_is_kept() {
         .unwrap()
         .execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (1);")
         .unwrap();
-    sync::import(&s3, "db", &a, false, 4, 2).unwrap();
+    sync::import(s3.as_ref(), "db", &a, false, 4, 2).unwrap();
     std::fs::copy(&a, &b).unwrap();
     Connection::open(&b).unwrap().execute("UPDATE t SET v = 2", []).unwrap();
     let value = || -> i64 {
-        sync::export(&s3, "db", &out, 2).unwrap();
+        sync::export(s3.as_ref(), "db", &out, 2).unwrap();
         let c = Connection::open(&out).unwrap();
         c.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap()
     };
 
     bucket.fail_next("manifest.json", Fault::LoseAnswer);
-    sync::upsert(&s3, "db", &a, &b).unwrap();
+    sync::upsert(s3.as_ref(), "db", &a, &b).unwrap();
     assert!(bucket.fault_is_spent());
     assert_eq!(value(), 2);
 
     bucket.fail_next("manifest.json", Fault::LoseAnswer);
-    sync::import(&s3, "db", &a, true, 4, 2).unwrap();
+    sync::import(s3.as_ref(), "db", &a, true, 4, 2).unwrap();
     assert!(bucket.fault_is_spent());
     assert_eq!(value(), 1);
     let _ = std::fs::remove_dir_all(&d);
@@ -290,8 +292,8 @@ fn an_upload_whose_answer_was_lost_is_kept() {
 /// The VFS registers once per process, so one test drives SQLite through it.
 #[test]
 fn a_commit_the_bucket_refused_is_an_error() {
-    let (bucket, s3) = Bucket::start();
-    sync::create(&s3, "app", 4).unwrap();
+    let (bucket, s3) = Fake::start();
+    sync::create(s3.as_ref(), "app", 4).unwrap();
     let d = dir("vfs");
     let paths = vfs::placeholders(&d, &["app".to_string()]).unwrap();
     let db = Arc::new(open(&s3, "app"));

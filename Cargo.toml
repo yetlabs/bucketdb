@@ -34,7 +34,7 @@ regex-lite = "0.1"
 
 [package]
 name = "bucketdb"
-description = "A Postgres database that lives in an S3 bucket, served by a sidecar"
+description = "A Postgres database that lives in a bucket, served by a sidecar"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

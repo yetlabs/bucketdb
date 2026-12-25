@@ -22,7 +22,7 @@
 //! them from the manifest. What it replaced is listed as retired and deleted by a
 //! later compaction, once no transaction can still be reading it.
 
-use crate::s3::{self, Client, Cond, Get, Put};
+use crate::bucket::{Bucket, Cond, Get, Put};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -232,11 +232,14 @@ struct Current {
     checked: Instant,
 }
 
+/// Numbers the objects this process writes: with its tag, no two are named alike.
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// A database a sidecar serves: shared by every connection to it.
 #[derive(Debug)]
 pub struct RemoteDb {
     pub name: String,
-    pub s3: Arc<Client>,
+    pub bucket: Arc<dyn Bucket>,
     pub opts: Options,
     current: Mutex<Current>,
     cache: Cache,
@@ -247,7 +250,6 @@ pub struct RemoteDb {
     pub rebased: AtomicU64,
     pub conflicts: AtomicU64,
     pub compactions: AtomicU64,
-    seq: AtomicU64,
     /// Set when a commit leaves enough segments to fold; the compactor waits on it.
     wake: (Mutex<bool>, std::sync::Condvar),
     /// A version of the past, served as it was: read only, never newer, its objects
@@ -297,11 +299,11 @@ impl RemoteDb {
     ///
     /// # Errors
     ///
-    /// When the database does not exist, or on S3 errors.
-    pub fn open(name: &str, s3: Arc<Client>, opts: Options) -> io::Result<RemoteDb> {
-        let snap = fetch_manifest(&s3, name)?
-            .ok_or_else(|| io::Error::other(format!("no database {name:?} in bucket {:?}", s3.bucket())))?;
-        RemoteDb::with(name, s3, opts, snap, false)
+    /// When the database does not exist, or on the bucket's errors.
+    pub fn open(name: &str, bucket: Arc<dyn Bucket>, opts: Options) -> io::Result<RemoteDb> {
+        let snap = fetch_manifest(bucket.as_ref(), name)?
+            .ok_or_else(|| io::Error::other(format!("no database {name:?} in bucket {:?}", bucket.url())))?;
+        RemoteDb::with(name, bucket, opts, snap, false)
     }
 
     /// A version of the past, served read only as it was (see [`crate::past::at`]).
@@ -309,18 +311,18 @@ impl RemoteDb {
     /// # Errors
     ///
     /// When the disk cache cannot be made.
-    pub fn open_pinned(name: &str, s3: Arc<Client>, opts: Options, snap: Snapshot) -> io::Result<RemoteDb> {
-        RemoteDb::with(name, s3, opts, snap, true)
+    pub fn open_pinned(name: &str, bucket: Arc<dyn Bucket>, opts: Options, snap: Snapshot) -> io::Result<RemoteDb> {
+        RemoteDb::with(name, bucket, opts, snap, true)
     }
 
-    fn with(name: &str, s3: Arc<Client>, opts: Options, snap: Snapshot, pinned: bool) -> io::Result<RemoteDb> {
+    fn with(name: &str, bucket: Arc<dyn Bucket>, opts: Options, snap: Snapshot, pinned: bool) -> io::Result<RemoteDb> {
         let disk = match &opts.disk_cache {
             Some((dir, cap)) => Some(DiskCache::new(dir.join(name), *cap)?),
             None => None,
         };
         Ok(RemoteDb {
             name: name.to_string(),
-            s3,
+            bucket,
             cache: Cache::new(opts.cache_bytes),
             disk,
             opts,
@@ -334,7 +336,6 @@ impl RemoteDb {
             rebased: AtomicU64::new(0),
             conflicts: AtomicU64::new(0),
             compactions: AtomicU64::new(0),
-            seq: AtomicU64::new(0),
             wake: (Mutex::new(false), std::sync::Condvar::new()),
             pinned,
         })
@@ -345,7 +346,7 @@ impl RemoteDb {
     ///
     /// # Errors
     ///
-    /// On S3 errors while checking for a newer manifest.
+    /// On the bucket's errors while checking for a newer manifest.
     pub fn snapshot(&self) -> io::Result<Arc<Snapshot>> {
         let (snap, fresh) = {
             let cur = lock(&self.current);
@@ -361,9 +362,9 @@ impl RemoteDb {
     ///
     /// # Errors
     ///
-    /// On S3 errors.
+    /// On the bucket's errors.
     pub fn refresh(&self, seen: &Arc<Snapshot>) -> io::Result<Arc<Snapshot>> {
-        let got = self.s3.get(&manifest_key(&self.name), None, Some(&seen.etag))?;
+        let got = self.bucket.get(&manifest_key(&self.name), None, Some(&seen.etag))?;
         let mut cur = lock(&self.current);
         cur.checked = Instant::now();
         if let Get::Found { body, etag } = got {
@@ -420,7 +421,7 @@ impl RemoteDb {
     ///
     /// # Errors
     ///
-    /// When the object holding the page is missing, or on S3 errors.
+    /// When the object holding the page is missing, or on the bucket's errors.
     pub fn read_page(&self, snap: &Snapshot, pgno: u64, out: &mut [u8]) -> io::Result<()> {
         let ps = snap.page_size();
         if pgno == 0 || pgno > snap.manifest.page_count {
@@ -472,7 +473,7 @@ impl RemoteDb {
 
     fn fetch(&self, key: &str, off: u64, len: u64) -> io::Result<Vec<u8>> {
         if self.pinned {
-            let body = crate::past::get_any(&self.s3, key, Some((off, len)))?;
+            let body = crate::past::get_any(self.bucket.as_ref(), key, Some((off, len)))?;
             if (body.len() as u64) < len {
                 return Err(io::Error::other(format!(
                     "{key}: {} bytes at {off}, wanted {len}",
@@ -481,7 +482,7 @@ impl RemoteDb {
             }
             return Ok(body);
         }
-        match self.s3.get(key, Some((off, len)), None)? {
+        match self.bucket.get(key, Some((off, len)), None)? {
             Get::Found { body, .. } if body.len() as u64 >= len => Ok(body),
             Get::Found { body, .. } => Err(io::Error::other(format!(
                 "{key}: {} bytes at {off}, wanted {len}",
@@ -492,13 +493,13 @@ impl RemoteDb {
     }
 
     fn write_segment(&self, version: u64, pages: &BTreeMap<u64, Vec<u8>>) -> io::Result<Segment> {
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let key = format!("{}/seg/{version:012}-{}-{n}", self.name, crate::process_tag());
         let mut body = Vec::with_capacity(pages.values().map(Vec::len).sum());
         for p in pages.values() {
             body.extend_from_slice(p);
         }
-        self.s3.put(&key, &body, Cond::None)?;
+        self.bucket.put(&key, &body, Cond::None)?;
         Ok(Segment {
             version,
             key,
@@ -510,7 +511,7 @@ impl RemoteDb {
     fn put_manifest(&self, manifest: &Manifest, over: &str) -> io::Result<Result<Arc<Snapshot>, bool>> {
         let json = serde_json::to_vec(manifest).map_err(io::Error::other)?;
         Ok(
-            match self.s3.put(&manifest_key(&self.name), &json, Cond::IfMatch(over))? {
+            match self.bucket.put(&manifest_key(&self.name), &json, Cond::IfMatch(over))? {
                 Put::PreconditionFailed { resent } => Err(resent),
                 Put::Done { etag } => Ok(Arc::new(Snapshot::new(manifest.clone(), etag))),
             },
@@ -522,7 +523,7 @@ impl RemoteDb {
     ///
     /// # Errors
     ///
-    /// On S3 errors, when the commit may or may not have landed; a lost race is
+    /// On the bucket's errors, when the commit may or may not have landed; a lost race is
     /// `Ok(None)`, not an error.
     pub fn commit(
         &self,
@@ -582,7 +583,7 @@ impl RemoteDb {
             let (landed, newest) = match self.put_manifest(&manifest, &over.etag)? {
                 Ok(snap) => (true, snap),
                 Err(resent) => {
-                    let newest = match fetch_manifest(&self.s3, &self.name)? {
+                    let newest = match fetch_manifest(self.bucket.as_ref(), &self.name)? {
                         Some(s) => Arc::new(s),
                         None => return Err(io::Error::other("the manifest is gone")),
                     };
@@ -610,7 +611,7 @@ impl RemoteDb {
                 }
                 return Ok(Some(snap));
             }
-            let _ = self.s3.delete(&seg.key);
+            let _ = self.bucket.delete(&seg.key);
             // Lost the race: replay over the newest version, if nothing overlaps (and
             // the pages the transaction read are known).
             let Some(reads) = reads else {
@@ -720,7 +721,7 @@ impl RemoteDb {
     ///
     /// # Errors
     ///
-    /// On S3 errors; a lost race is `Ok(None)`.
+    /// On the bucket's errors; a lost race is `Ok(None)`.
     pub fn compact(&self) -> io::Result<Option<Arc<Snapshot>>> {
         let started = Instant::now();
         let current = lock(&self.current).snap.clone();
@@ -749,14 +750,14 @@ impl RemoteDb {
             chrono::Utc::now().format("%Y%m%dT%H%M%S"),
             m.version,
             crate::process_tag(),
-            self.seq.fetch_add(1, Ordering::Relaxed)
+            SEQ.fetch_add(1, Ordering::Relaxed)
         );
 
         // Each folded segment is read whole, once.
         let mut segs: HashMap<Arc<str>, Vec<u8>> = HashMap::new();
         for (key, _) in snap.in_segments.values() {
             if !segs.contains_key(key) {
-                let Get::Found { body, .. } = self.s3.get(key, None, None)? else {
+                let Get::Found { body, .. } = self.bucket.get(key, None, None)? else {
                     return Err(io::Error::other(format!("{key}: missing")));
                 };
                 segs.insert(key.clone(), body);
@@ -787,7 +788,7 @@ impl RemoteDb {
                                 buf[dst..dst + ps as usize].copy_from_slice(&s[at as usize..(at + ps) as usize]);
                             }
                         }
-                        self.s3.put(&format!("{prefix}/{chunk:08}"), &buf, Cond::None)?;
+                        self.bucket.put(&format!("{prefix}/{chunk:08}"), &buf, Cond::None)?;
                     }
                 }));
             }
@@ -846,7 +847,7 @@ impl RemoteDb {
             let (won, newest) = if let Ok(new) = self.put_manifest(&manifest, &over.etag)? {
                 (true, new)
             } else {
-                let newest = match fetch_manifest(&self.s3, &self.name)? {
+                let newest = match fetch_manifest(self.bucket.as_ref(), &self.name)? {
                     Some(s) => Arc::new(s),
                     None => return Err(io::Error::other("the manifest is gone")),
                 };
@@ -885,7 +886,7 @@ impl RemoteDb {
             over = newest;
         }
         for &chunk in &chunks {
-            let _ = self.s3.delete(&format!("{prefix}/{chunk:08}"));
+            let _ = self.bucket.delete(&format!("{prefix}/{chunk:08}"));
         }
         Ok(None)
     }
@@ -909,7 +910,7 @@ impl RemoteDb {
     /// Adds what a compaction retired to gc.json and deletes what has waited out the
     /// grace period. Runs only after the compaction's manifest won.
     fn collect_garbage(&self, add: Vec<Retired>) -> io::Result<()> {
-        collect_garbage(&self.s3, &self.name, self.opts.grace, &add)
+        collect_garbage(self.bucket.as_ref(), &self.name, self.opts.grace, &add)
     }
 }
 
@@ -918,11 +919,11 @@ impl RemoteDb {
 ///
 /// # Errors
 ///
-/// On S3 errors, or when gc.json keeps changing under it.
-pub fn collect_garbage(s3: &Client, db: &str, grace: Duration, add: &[Retired]) -> io::Result<()> {
+/// On the bucket's errors, or when gc.json keeps changing under it.
+pub fn collect_garbage(bucket: &dyn Bucket, db: &str, grace: Duration, add: &[Retired]) -> io::Result<()> {
     let key = gc_key(db);
     for _ in 0..4 {
-        let (mut list, etag): (Vec<Retired>, Option<String>) = match s3.get(&key, None, None)? {
+        let (mut list, etag): (Vec<Retired>, Option<String>) = match bucket.get(&key, None, None)? {
             Get::Found { body, etag } => (serde_json::from_slice(&body).unwrap_or_default(), Some(etag)),
             _ => (Vec::new(), None),
         };
@@ -932,9 +933,9 @@ pub fn collect_garbage(s3: &Client, db: &str, grace: Duration, add: &[Retired]) 
         let (expired, keep): (Vec<Retired>, Vec<Retired>) = list.into_iter().partition(|r| now - r.at >= grace);
         let json = serde_json::to_vec(&keep).map_err(io::Error::other)?;
         let cond = etag.as_deref().map_or(Cond::IfNoneMatch, Cond::IfMatch);
-        if let Put::Done { .. } = s3.put(&key, &json, cond)? {
+        if let Put::Done { .. } = bucket.put(&key, &json, cond)? {
             for r in expired {
-                let _ = s3.delete(&r.key);
+                let _ = bucket.delete(&r.key);
             }
             return Ok(());
         }
@@ -955,9 +956,9 @@ pub fn objects(snap: &Snapshot) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// On S3 errors, or a manifest that does not parse.
-pub fn fetch_manifest(s3: &Client, db: &str) -> io::Result<Option<Snapshot>> {
-    match s3.get(&manifest_key(db), None, None)? {
+/// On the bucket's errors, or a manifest that does not parse.
+pub fn fetch_manifest(bucket: &dyn Bucket, db: &str) -> io::Result<Option<Snapshot>> {
+    match bucket.get(&manifest_key(db), None, None)? {
         Get::Found { body, etag } => {
             let manifest: Manifest = serde_json::from_slice(&body).map_err(io::Error::other)?;
             Ok(Some(Snapshot::new(manifest, etag)))
@@ -971,10 +972,10 @@ pub fn fetch_manifest(s3: &Client, db: &str) -> io::Result<Option<Snapshot>> {
 ///
 /// # Errors
 ///
-/// When the database exists, or on S3 errors.
-pub fn create(s3: &s3::Client, db: &str, manifest: &Manifest) -> io::Result<()> {
+/// When the database exists, or on the bucket's errors.
+pub fn create(bucket: &dyn Bucket, db: &str, manifest: &Manifest) -> io::Result<()> {
     let json = serde_json::to_vec(manifest).map_err(io::Error::other)?;
-    match s3.put(&manifest_key(db), &json, Cond::IfNoneMatch)? {
+    match bucket.put(&manifest_key(db), &json, Cond::IfNoneMatch)? {
         Put::Done { .. } => Ok(()),
         Put::PreconditionFailed { .. } => Err(io::Error::other(format!("database {db:?} already exists"))),
     }

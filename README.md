@@ -2,7 +2,7 @@
 
 # BucketDB
 
-**A Postgres database that lives in an S3 bucket, served by a sidecar.**
+**A Postgres database that lives in a bucket (S3, R2, Google Cloud Storage), served by a sidecar.**
 
 BucketDB runs beside your app (a container, a VM, a Lambda extension) and speaks the
 Postgres wire protocol on `localhost`. Your app connects with the driver and ORM it
@@ -22,7 +22,7 @@ Inside, one small binary (4.7 MB on macOS, ~5 MB static for Linux):
 
 ```
 Postgres wire ──▶ sqlparser AST ──▶ rewritten for SQLite ──▶ SQLite ──▶ VFS ──▶ S3
-   (pg.rs)          (sql.rs)          (sql.rs, types.rs)               (vfs.rs, store.rs, s3.rs)
+   (pg.rs)          (sql.rs)          (sql.rs, types.rs)               (vfs.rs, store.rs, bucket.rs)
 ```
 
 SQLite is the executor nobody sees: it plans and runs the queries, but the app never
@@ -33,7 +33,7 @@ conditional swap of the manifest.
 **Good for** read-mostly databases and modest write rates: APIs over reference data,
 per-tenant or per-app databases, functions that need SQL without a server.
 **Not for** high write throughput: every commit is two S3 PUTs (~20-50 commits/s on
-AWS S3 across all sidecars of a database).
+AWS S3 across all sidecars of a database, about one on R2 and Google).
 
 ## Install
 
@@ -66,7 +66,7 @@ COPY --from=ghcr.io/yetlabs/bucketdb:latest /bucketdb /opt/extensions/bucketdb
 
 ```sh
 cargo build --release
-export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...   # BUCKETDB_S3_ENDPOINT for MinIO, R2...
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...   # BUCKETDB_S3_ENDPOINT for MinIO...
 
 bucketdb import app.sqlite s3://my-bucket/app     # or: bucketdb create s3://my-bucket/app
 bucketdb serve s3://my-bucket/app                 # postgres://localhost:5432/app, redis://localhost:6379
@@ -109,7 +109,7 @@ psql postgres://postgres@localhost:5432/app -c 'select count(*) from users'
 - **Cache**: pages in memory (sharded CLOCK, `BUCKETDB_CACHE_MB`), and on local disk when
   `BUCKETDB_DISK_CACHE_DIR` is set (Lambda's `/tmp`), bounded by `BUCKETDB_DISK_CACHE_MB`.
 - **Locks** are per process: readers never wait (they read their snapshot), one
-  connection at a time writes. Between sidecars, the manifest's If-Match is all.
+  connection at a time writes. Between sidecars, the manifest's conditional PUT is all.
 
 ## The Postgres side
 
@@ -230,8 +230,27 @@ sidecar may lag by up to `BUCKETDB_STALENESS_MS`.
 
 ## Use
 
-A database in the bucket is always written `s3://bucket/path`; any other argument
-is a local file.
+A database in the bucket is always written `s3://bucket/path`, `r2://bucket/path` or
+`gs://bucket/path`; any other argument is a local file.
+
+### Which bucket
+
+The address says which cloud it is, and one sidecar may serve databases of several.
+Each implements `Bucket` (`crates/storage/src/bucket.rs`) in a file of its own, with
+what sets it apart:
+
+| | set | what differs |
+|---|---|---|
+| `s3://` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `BUCKETDB_S3_REGION`; `BUCKETDB_S3_ENDPOINT` for MinIO and the like | commits over `If-Match` |
+| `r2://` | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`; `BUCKETDB_R2_ENDPOINT` for a jurisdiction | one write a second to a key; no versions, so [no past](#its-past) |
+| `gs://` | `GCS_ACCESS_KEY_ID`, `GCS_SECRET_ACCESS_KEY` (an [HMAC key](https://cloud.google.com/storage/docs/authentication/hmackeys)); `GOOGLE_CLOUD_PROJECT` for `create` to make the bucket | one write a second to a key; commits over the object's generation, as `If-Match` is for reads there |
+
+`r2://` and `gs://` take the `AWS_*` keys when their own are not set, and an `s3://`
+address whose endpoint is Cloudflare's or Google's is treated as theirs.
+
+A commit writes the manifest, so on R2 and Google a database takes about one commit a
+second: past that the bucket answers 429, and the commit waits for its turn, up to 20
+seconds. They suit a database read much and written little; one written often wants S3.
 
 ```sh
 export BUCKETDB_S3_ENDPOINT=http://127.0.0.1:9100   # omit for AWS
@@ -280,7 +299,7 @@ memory).
 
 ### Its past
 
-With the bucket's versioning on, S3 keeps every manifest a commit replaced and every
+With the bucket's versioning on (S3 and Google; R2 has none), it keeps every manifest a commit replaced and every
 object a compaction deleted: each commit is a version to look at again, export, or
 go back to, for as long as the bucket's lifecycle keeps old versions.
 
@@ -296,7 +315,7 @@ then. A version served with `--at` is read only (a write gets `25006`) and never
 newer; what a compaction deleted is read from its kept version. `restore` writes the
 version to a file and uploads it as a new base, as `import --replace` does: sidecars
 move to it at their next transaction, and one under way when it lands runs again.
-The key needs `s3:ListBucketVersions` and `s3:GetObjectVersion` besides the usual.
+On S3 the key needs `s3:ListBucketVersions` and `s3:GetObjectVersion` besides the usual.
 
 ## AWS Lambda
 
@@ -362,4 +381,7 @@ See [AGENTS.md](AGENTS.md) for the conventions (English, Conventional Commits).
   conflicts and runs again. A schema change conflicts with every concurrent commit.
 - A transaction's pages are held in memory until commit (bounded by
   `BUCKETDB_MAX_TXN_MB`).
-- Unix only; tested against MinIO (AWS S3 has conditional PUTs since late 2024).
+- Unix only; tested against MinIO, and against buckets in memory that behave as R2 and
+  Google document; not yet on a bucket of theirs, but for the signature, which Google's
+  servers work out the same. Commits are not grouped, which R2 and Google would need to
+  take more than one a second.

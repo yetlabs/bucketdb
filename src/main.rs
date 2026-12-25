@@ -1,15 +1,16 @@
-//! bucketdb: a Postgres database that lives in an S3 bucket, served by a sidecar.
+//! bucketdb: a Postgres database that lives in a bucket, served by a sidecar.
 //!
 //! The command line over the libraries: [`bucketdb_postgres`] speaks the Postgres
 //! protocol and runs the SQL on SQLite, [`bucketdb_redis`] speaks Redis's over a
 //! table of the same database, [`bucketdb_storage`] keeps the SQLite file in a
-//! bucket. A database is always written `s3://bucket/path`;
-//! anything else is a local file.
+//! bucket. A database is always written `s3://bucket/path`, `r2://bucket/path` or
+//! `gs://bucket/path`; anything else is a local file.
 
 mod lambda;
 
 use bucketdb_postgres as postgres;
 use bucketdb_redis as redis;
+use bucketdb_storage::bucket::{Bucket, Cloud};
 use bucketdb_storage::{Remote, env_num, lambda_memory_mb, past, store, sync, vfs};
 use std::path::Path;
 use std::sync::Arc;
@@ -38,8 +39,12 @@ const USAGE: &str = "usage:
   bucketdb create s3://bucket/db                   an empty database
   bucketdb compact s3://bucket/db
 
+The address says the cloud: s3://bucket/db, r2://bucket/db, gs://bucket/db
 S3: BUCKETDB_S3_ENDPOINT (AWS when unset), BUCKETDB_S3_REGION,
     AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+R2: R2_ACCOUNT_ID (or BUCKETDB_R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
+Google Cloud Storage: GCS_ACCESS_KEY_ID, GCS_SECRET_ACCESS_KEY (an HMAC key),
+    GOOGLE_CLOUD_PROJECT (to create the bucket)
 Ports: POSTGRES_PORT (5432), REDIS_PORT (6379; SELECT n is the nth database)
 Auth: BUCKETDB_PASSWORD (any user; trust when unset), for both
 Limits: BUCKETDB_MAX_CONNECTIONS (64), BUCKETDB_MAX_TXN_MB (256)
@@ -102,10 +107,15 @@ fn main() {
 
 /// A local file argument, refused when it looks like a bucket URL.
 fn local(path: &str) -> Result<&str> {
-    if path.starts_with("s3://") {
+    if Cloud::of(path).is_some() {
         return Err(format!("{path}: expected a local file here").into());
     }
     Ok(path)
+}
+
+/// Logs what a bucket has cost so far.
+fn log_cost(bucket: &dyn Bucket) {
+    log::info!("{}: {}", bucket.url(), bucket.stats());
 }
 
 fn chunk_pages() -> u64 {
@@ -118,9 +128,9 @@ fn threads() -> u64 {
 
 fn export_at(when: &str, url: &str, file: &str) -> Result<()> {
     let (remote, file) = (Remote::parse(url)?, local(file)?);
-    let s3 = remote.client()?;
-    let snap = past::at(&s3, &remote.db, when)?;
-    past::export_at(&s3, &snap, file, threads())?;
+    let bucket = remote.open()?;
+    let snap = past::at(bucket.as_ref(), &remote.db, when)?;
+    past::export_at(bucket.as_ref(), &snap, file, threads())?;
     log::info!("exported v{} of {remote}, as of {when}", snap.manifest.version);
     Ok(())
 }
@@ -128,33 +138,33 @@ fn export_at(when: &str, url: &str, file: &str) -> Result<()> {
 /// Prints the versions the bucket keeps, the newest first, as JSON.
 fn versions(url: &str, limit: &str) -> Result<()> {
     let remote = Remote::parse(url)?;
-    let s3 = remote.client()?;
-    let list = past::versions(&s3, &remote.db, limit.parse()?)?;
+    let bucket = remote.open()?;
+    let list = past::versions(bucket.as_ref(), &remote.db, limit.parse()?)?;
     println!("{}", serde_json::to_string(&list)?);
     Ok(())
 }
 
 fn restore(when: &str, url: &str) -> Result<()> {
     let remote = Remote::parse(url)?;
-    let s3 = remote.client()?;
-    let version = past::restore(&s3, &remote.db, when, chunk_pages(), threads())?;
+    let bucket = remote.open()?;
+    let version = past::restore(bucket.as_ref(), &remote.db, when, chunk_pages(), threads())?;
     log::info!("{remote}: v{version}, of {when}, is the current version again");
-    s3.log_stats();
+    log_cost(bucket.as_ref());
     Ok(())
 }
 
 fn import(file: &str, url: &str, replace: bool) -> Result<()> {
     let (file, remote) = (local(file)?, Remote::parse(url)?);
-    let s3 = remote.client()?;
-    sync::import(&s3, &remote.db, file, replace, chunk_pages(), threads())?;
-    s3.log_stats();
+    let bucket = remote.open()?;
+    sync::import(bucket.as_ref(), &remote.db, file, replace, chunk_pages(), threads())?;
+    log_cost(bucket.as_ref());
     Ok(())
 }
 
 fn create(url: &str) -> Result<()> {
     let remote = Remote::parse(url)?;
-    let s3 = remote.client()?;
-    sync::create(&s3, &remote.db, chunk_pages())?;
+    let bucket = remote.open()?;
+    sync::create(bucket.as_ref(), &remote.db, chunk_pages())?;
     log::info!("created {remote}");
     Ok(())
 }
@@ -162,29 +172,29 @@ fn create(url: &str) -> Result<()> {
 /// Folds a database's segments into its chunks now.
 fn compact(url: &str) -> Result<()> {
     let remote = Remote::parse(url)?;
-    let s3 = remote.client()?;
-    let rdb = store::RemoteDb::open(&remote.db, s3.clone(), store::Options::from_env())?;
+    let bucket = remote.open()?;
+    let rdb = store::RemoteDb::open(&remote.db, bucket.clone(), store::Options::from_env())?;
     match rdb.compact()? {
         Some(snap) => log::info!("{remote}: v{}, no segments left", snap.manifest.version),
         None => log::info!("{remote}: nothing to compact (or another compaction won)"),
     }
-    s3.log_stats();
+    log_cost(bucket.as_ref());
     Ok(())
 }
 
 fn export(url: &str, file: &str) -> Result<()> {
     let (remote, file) = (Remote::parse(url)?, local(file)?);
-    let s3 = remote.client()?;
-    sync::export(&s3, &remote.db, file, threads())?;
-    s3.log_stats();
+    let bucket = remote.open()?;
+    sync::export(bucket.as_ref(), &remote.db, file, threads())?;
+    log_cost(bucket.as_ref());
     Ok(())
 }
 
 fn upsert(base: &str, updated: &str, url: &str) -> Result<()> {
     let (base, updated, remote) = (local(base)?, local(updated)?, Remote::parse(url)?);
-    let s3 = remote.client()?;
-    sync::upsert(&s3, &remote.db, base, updated)?;
-    s3.log_stats();
+    let bucket = remote.open()?;
+    sync::upsert(bucket.as_ref(), &remote.db, base, updated)?;
+    log_cost(bucket.as_ref());
     Ok(())
 }
 
@@ -224,32 +234,33 @@ fn serve(args: &[String]) -> Result<()> {
         }
     }
     // One client per bucket.
-    let mut clients: Vec<(String, Arc<bucketdb_storage::s3::Client>)> = Vec::new();
+    let mut clients: Vec<((Cloud, String), Arc<dyn Bucket>)> = Vec::new();
     let paths = vfs::placeholders(Path::new(&dir), &names)?;
     let mut served = Vec::new();
     let mut rdbs = Vec::new();
     // The moment a version of the past is seen at, for the keys' TTLs.
     let mut at_ms = None;
     for (remote, path) in remotes.iter().zip(&paths) {
-        let s3 = if let Some((_, c)) = clients.iter().find(|(b, _)| *b == remote.bucket) {
-            c.clone()
+        let id = (remote.cloud, remote.bucket.clone());
+        let bucket = if let Some((_, b)) = clients.iter().find(|(i, _)| *i == id) {
+            b.clone()
         } else {
-            let c = remote.client()?;
-            clients.push((remote.bucket.clone(), c.clone()));
-            c
+            let b = remote.open()?;
+            clients.push((id, b.clone()));
+            b
         };
         if create && at.is_none() {
-            sync::ensure(&s3, &remote.db, chunk_pages())?;
+            sync::ensure(bucket.as_ref(), &remote.db, chunk_pages())?;
         }
         // A version of the past: read only, as it was.
         let rdb = Arc::new(match &at {
             Some(when) => {
-                let (snap, moment) = past::at_moment(&s3, &remote.db, when)?;
+                let (snap, moment) = past::at_moment(bucket.as_ref(), &remote.db, when)?;
                 at_ms.get_or_insert(moment);
                 log::info!("{}: v{}, as of {when}, read only", remote.name, snap.manifest.version);
-                store::RemoteDb::open_pinned(&remote.db, s3, store::Options::from_env(), snap)?
+                store::RemoteDb::open_pinned(&remote.db, bucket, store::Options::from_env(), snap)?
             }
-            None => store::RemoteDb::open(&remote.db, s3, store::Options::from_env())?,
+            None => store::RemoteDb::open(&remote.db, bucket, store::Options::from_env())?,
         });
         log::info!("{}: {remote}", remote.name);
         served.push((path.to_string_lossy().into_owned(), rdb.clone()));
@@ -310,7 +321,7 @@ fn serve(args: &[String]) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         names.join(", ")
     );
-    // Compaction: any sidecar may fold; the manifest's If-Match keeps one winner.
+    // Compaction: any sidecar may fold; the manifest's condition keeps one winner.
     for rdb in &rdbs {
         let rdb = rdb.clone();
         std::thread::spawn(move || {
@@ -328,11 +339,11 @@ fn serve(args: &[String]) -> Result<()> {
         let mut last = 0;
         loop {
             std::thread::sleep(Duration::from_secs(10));
-            let now: u64 = clients.iter().map(|(_, c)| c.requests()).sum();
+            let now: u64 = clients.iter().map(|(_, c)| c.stats().requests()).sum();
             if now != last {
                 last = now;
                 for (_, c) in &clients {
-                    c.log_stats();
+                    log_cost(c.as_ref());
                 }
                 for d in &rdbs {
                     d.log_stats();
